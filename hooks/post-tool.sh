@@ -184,6 +184,15 @@ shell_command() {
   kil_session_set '.dirs[$top] = $branch' --arg top "$KIL_TOP" --arg branch "$KIL_BRANCH"
   kil_set_active "$SESSION_ID"
 
+  # The mute command cannot write in a sandbox, so do its work here too.
+  if printf '%s' "$COMMAND" | grep -qE "keep-it-linear[\"']? +mute +--session +[\"']?$SESSION_ID"; then
+    if printf '%s' "$COMMAND" | grep -qE 'mute .*--off'; then
+      kil_session_set '.muted = false'
+    else
+      kil_session_set '.muted = true'
+    fi
+  fi
+
   remote_name=$(git -C "$KIL_TOP" config "branch.$KIL_BRANCH.remote")
   remote=$(git -C "$KIL_TOP" rev-parse --verify --quiet "refs/remotes/${remote_name:-origin}/$KIL_BRANCH")
   before_sha=$(kil_get "$KIL_RECORD" .remote)

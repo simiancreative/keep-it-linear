@@ -57,7 +57,7 @@ text=$(
     kil_link_help
   fi
   echo "Update Linear when you finish something notable or when a decision is made. Use the keep-it-linear update skill for each change."
-  echo "In commits, branch names and pull requests, write only the ticket ID: no title, no quote and no link from Linear."
+  echo "In commits, branch names and pull requests, describe the change in your own words. From Linear, use only the ticket ID there: no title, no quote and no link."
   kil_footer "$SESSION_ID"
 )
 kil_emit_context SessionStart "$text"

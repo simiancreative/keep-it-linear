@@ -31,13 +31,13 @@ die() {
   exit 1
 }
 
+die_read_only() { die "cannot write in $KIL_STATE. In a sandbox, run this command again with approval to write there"; }
 need_repo() { kil_repo "$PWD" || die "this folder is not on a branch of a git repo"; }
 need_config() { kil_config || die "this repo has no valid config. Use the setup skill of keep-it-linear"; }
 
 # A branch link needs a session for the start time. The command has none, so
 # only commits that exist now count as old.
 load_branch() {
-  kil_lock || die "cannot write in $KIL_STATE"
   KIL_SESSION=$(jq -cn --argjson t "$(date +%s)" '{started: $t}')
   kil_load_commits
   kil_load_record
@@ -97,6 +97,7 @@ link() {
     esac
     shift
   done
+  kil_lock || die_read_only
   load_branch
   if [ -n "$clear" ]; then
     kil_record_set 'del(.ticket, .ticketUrl, .project, .projectUrl, .doc, .docUrl, .none)'
@@ -110,7 +111,7 @@ link() {
       | del(.none) + $new + {asked: true}' --args "${args[@]}" ||
       die "cannot save the link"
   fi
-  kil_save_record || die "cannot write in $KIL_STATE"
+  kil_save_record || die_read_only
   status_text
 }
 
@@ -145,10 +146,13 @@ mute() {
   [ -n "$session" ] || die "mute needs --session ID. Each reminder shows the ID"
   need_repo
   need_config
-  kil_lock || die "cannot write in $KIL_STATE"
-  kil_load_session "$session" "$(date +%s)"
-  kil_session_set '.muted = $m' --argjson m "$value"
-  kil_save_session || die "cannot write in $KIL_STATE"
+  # In a sandbox this cannot write. That is fine: the PostToolUse hook runs
+  # outside the sandbox, sees this command and saves the same change.
+  if kil_lock; then
+    kil_load_session "$session" "$(date +%s)"
+    kil_session_set '.muted = $m' --argjson m "$value"
+    kil_save_session
+  fi
   if [ "$value" = true ]; then echo "No more reminders in this session."; else echo "The reminders are on again."; fi
 }
 

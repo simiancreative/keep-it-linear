@@ -81,7 +81,9 @@ kil_config() {
 # two seconds and then continues without it.
 kil_lock() {
   local i=0
-  mkdir -p "$KIL_STATE/branches" "$KIL_STATE/sessions" || return 1
+  mkdir -p "$KIL_STATE/branches" "$KIL_STATE/sessions" 2>/dev/null || return 1
+  # A sandbox can make the git folder read-only.
+  [ -w "$KIL_STATE" ] || return 1
   [ -n "$(find "$KIL_STATE/lock" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rmdir "$KIL_STATE/lock"
   while ! mkdir "$KIL_STATE/lock" 2>/dev/null; do
     i=$((i + 1))
@@ -100,8 +102,8 @@ kil_unlock() {
 # Writes stdin to a file in one step, and never writes an empty file.
 kil_write() {
   local file=$1 tmp="$1.$$.tmp"
-  cat >"$tmp" && [ -s "$tmp" ] && mv -f "$tmp" "$file" && return 0
-  rm -f "$tmp"
+  { cat >"$tmp"; } 2>/dev/null && [ -s "$tmp" ] && mv -f "$tmp" "$file" && return 0
+  rm -f "$tmp" 2>/dev/null
   return 1
 }
 

@@ -121,7 +121,7 @@ t_start_linked() { # R2.S1 R4.S7 R8.S1
   done
   linear mcp__linear__save_issue '{"id":"ENG-12"}'
   start; has "last Linear update: just now"
-  has "when a decision is made"; has "write only the ticket ID"
+  has "when a decision is made"; has "use only the ticket ID"
 }
 t_ticket_from_branch() { # R2.S2
   repo; git switch -qc eng-12-rate-limit; start; has "ENG-12"
@@ -278,6 +278,17 @@ t_mute() { # R7.S1 R7.S3
   commit a; git push -q -u origin eng-12-x 2>/dev/null; bash_tool "git push"; silent
   bash_tool "gh pr create" "$PR"; silent; commit b; stop; silent; start compact; silent
   sleep 1; new_session; start; has "does not have 2 commits"; commit c; stop; has "1 commit"
+}
+t_read_only_git_folder() { # R7.S1: the Codex sandbox
+  repo; git switch -qc eng-12-x; start; commit a
+  chmod -R a-w .git/keep-it-linear
+  OUT=$("$KIL" mute --session "$S" 2>&1); STATUS=$?; ok; has "No more reminders"; hasnt "ermission"
+  OUT=$("$KIL" status 2>&1); has "ENG-12"
+  OUT=$("$KIL" link --ticket ENG-1 2>&1) && fail "link did not report the problem"; has "with approval"
+  chmod -R u+w .git/keep-it-linear
+  bash_tool "'$KIL' mute --session $S"; silent; stop; silent
+  bash_tool "'$KIL' mute --session $S --off"; stop; has "1 commit"
+  bash_tool "'$KIL' mute --session another"; commit b; stop; has "1 commit"
 }
 t_broken_things() { # R7.S2
   repo; git switch -qc eng-12-x; start; commit a
