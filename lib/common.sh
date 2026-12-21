@@ -245,7 +245,8 @@ kil_load_commits() {
 #   synced    in a Linear update of this branch
 #   reminded  the agent had a reminder for it
 #   own       on this branch when the agent left it, so a branch that starts
-#             from here does not count it
+#             from here does not count it. After a merge, the default branch
+#             does: there the first branch has no commits of its own any more
 # Sets KIL_RECORD_NEW=1 for a new record, and KIL_OTHERS: the commits that
 # another branch already handled, for example before a merge to main or below
 # a stacked branch. Needs the session and the commits.
@@ -261,11 +262,11 @@ kil_load_record() {
   fi
   KIL_OTHERS=$(cat "$KIL_STATE"/branches/*.json 2>/dev/null |
     jq -cRn --arg b "$KIL_BRANCH" --argjson commits "$KIL_COMMITS" \
-      --arg heads "$(git -C "$KIL_TOP" for-each-ref --format='%(refname:lstrip=2)' refs/heads)" '
+      --arg default "$KIL_DEFAULT" --arg heads "$(git -C "$KIL_TOP" for-each-ref --format='%(refname:lstrip=2)' refs/heads)" '
       ($commits | map({(.id): true}) | add // {}) as $here
       | ($heads | split("\n") | map({(.): true}) | add // {}) as $exists
       | [inputs | fromjson? | objects | select(.branch != $b)
-         | (.synced, .reminded, (if $exists[.branch // ""] then .own else null end)) | arrays | .[] | strings | select($here[.])]
+         | (.synced, .reminded, (if $b != $default and $exists[.branch // ""] then .own else null end)) | arrays | .[] | strings | select($here[.])]
       | unique')
   [ -n "$KIL_OTHERS" ] || KIL_OTHERS='[]'
 }

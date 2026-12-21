@@ -264,7 +264,12 @@ command_branch() {
 pull_request_branch() {
   local file branch number
   if [ "$PR_ACTION" = create ]; then
-    printf '%s' "${PR_HEAD:-$KIL_BRANCH}"
+    # The value of a variable is not known here. It is almost always the
+    # current branch.
+    case $PR_HEAD in "" | TEXT | *'$'* | *'`'*) PR_HEAD=$KIL_BRANCH ;; esac
+    [ "$PR_HEAD" = "$KIL_BRANCH" ] || [ -f "$(kil_record_file "$PR_HEAD")" ] ||
+      git -C "$KIL_TOP" show-ref --verify --quiet "refs/heads/$PR_HEAD" || return
+    printf '%s' "$PR_HEAD"
     return
   fi
   if [ -n "$PR_NUMBER" ]; then

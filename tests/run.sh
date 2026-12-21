@@ -509,6 +509,20 @@ t_pr_create_with_head() { # R3.S1
   [ "$(record .pr.number eng-12-x)" = 7 ] || fail "no number on the branch"
   stop; has "ENG-13"; hasnt "ENG-12"
 }
+t_pr_create_with_a_variable() { # R3.S1
+  local head
+  for head in '"$BRANCH"' '$BRANCH' '"$(git branch --show-current)"' '$(git branch --show-current)'; do
+    repo; git switch -qc eng-12-x; start
+    bash_tool "gh pr create --head $head --fill" "$PR"; has "opened for ENG-12"
+    [ "$(record .pr.number eng-12-x)" = 7 ] || fail "no number for $head"
+  done
+  bash_tool "gh pr create --head only-on-github" "$PR"; has "(#7)"; has "not known"
+}
+t_local_merge() { # R4.S1
+  repo; start; git switch -qc topic; bash_tool "git switch -c topic"; commit a; bash_tool "git commit"
+  git switch -q main; bash_tool "git switch main"; git merge -q --no-edit topic; bash_tool "git merge topic"
+  stop; has "1 commit since"; stop; silent
+}
 t_pr_that_nobody_saw_open() { # R3.S2
   repo; git switch -qc eng-12-x; start; commit a
   bash_tool "gh pr merge 7"; has "merged (#7)"; has "If it is the pull request for ENG-12"; has "describes what shipped"; stop; silent
