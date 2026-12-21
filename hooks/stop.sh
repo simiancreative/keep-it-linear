@@ -14,9 +14,9 @@ SESSION_ID=$(kil_get "$INPUT" .session_id)
 CWD=$(kil_get "$INPUT" .cwd)
 [ -n "$SESSION_ID" ] || exit 0
 
-# Adds the text for one branch to TEXT. $1 folder, $2 branch
+# Adds the text for one branch to TEXT.
 TEXT=""
-check_branch() {
+check_branch() { # folder, branch, checked-out branch
   local count part
   kil_repo "$1" && kil_config && kil_lock || return
   KIL_BRANCH=$2
@@ -33,10 +33,11 @@ check_branch() {
 
 }$(
       echo "keep-it-linear: Linear does not have this work yet."
+      [ "$KIL_BRANCH" = "$3" ] || printf '  branch   "%s", not checked out now\n' "$KIL_BRANCH"
       kil_describe
       printf '  work     %s since the last update\n' "$(kil_plural "$count" commit)"
       echo "Judge what is needed: a status, a comment, a doc or project update, a new ticket. Read the ticket first, and use the keep-it-linear update skill. If nothing is needed, say why in one line. This reminder comes once."
-      [ -n "$(kil_ticket)" ] || kil_link_help
+      [ -n "$(kil_ticket)" ] || [ "$KIL_BRANCH" != "$3" ] || kil_link_help
     )"
     kil_mark_reminded
   fi
@@ -62,8 +63,9 @@ check_folder() {
     [ -n "$branch" ] || continue
     case $DONE in *$'\n'"$KIL_STATE $branch"$'\n'*) continue ;; esac
     DONE="$DONE$KIL_STATE $branch"$'\n'
-    [ "$branch" = "$current" ] || git -C "$KIL_TOP" show-ref --verify --quiet "refs/heads/$branch" || continue
-    check_branch "$1" "$branch"
+    [ "$branch" = "$current" ] || git -C "$KIL_TOP" show-ref --verify --quiet "refs/heads/$branch" ||
+      [ -f "$(kil_record_file "$branch")" ] || continue
+    check_branch "$1" "$branch" "$current"
     kil_unlock
   done <<<"$branches"$'\n'"$current"
 }

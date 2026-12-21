@@ -244,9 +244,8 @@ kil_load_commits() {
 # the session into "old", so that old work gives no reminder.
 #   synced    in a Linear update of this branch
 #   reminded  the agent had a reminder for it
-#   own       on this branch when the agent left it, so a branch that starts
-#             from here does not count it. After a merge, the default branch
-#             does: there the first branch has no commits of its own any more
+#   own       made on this branch, and in none of the lists above. They stay
+#             the work of this branch after a merge to the default branch
 # Sets KIL_RECORD_NEW=1 for a new record, and KIL_OTHERS: the commits that
 # another branch already handled, for example before a merge to main or below
 # a stacked branch. Needs the session and the commits.
@@ -260,15 +259,54 @@ kil_load_record() {
       --argjson started "$(kil_get "$KIL_SESSION" .started)" \
       '{branch: $b, old: [$commits[] | select(.t < $started) | .id], synced: [], reminded: []}')
   fi
+  kil_add_merged
+  kil_load_others
+}
+
+# Prints the commits of another branch, and with a record also its merged ones.
+kil_commits_of() { # branch, record
+  local KIL_BRANCH=$1 KIL_RECORD=${2:-} KIL_COMMITS
+  kil_load_commits
+  [ -z "$KIL_RECORD" ] || kil_add_merged
+  printf '%s' "$KIL_COMMITS"
+}
+
+# Adds the commits of this branch that are in the default branch now, so that
+# the reminder for merged work names the ticket of its branch.
+kil_add_merged() {
+  local missing main
+  [ "$KIL_BRANCH" != "$KIL_DEFAULT" ] || return 0
+  missing=$(printf '%s' "$KIL_RECORD" | jq -c --argjson c "$KIL_COMMITS" \
+    '[.own, .synced, .reminded] | map(if type == "array" then . else [] end) | .[0] - .[1] - .[2] - [$c[].id]')
+  [ -n "$missing" ] && [ "$missing" != '[]' ] || return 0
+  main=$(kil_commits_of "$KIL_DEFAULT")
+  KIL_COMMITS=$(jq -cn --argjson c "$KIL_COMMITS" --argjson main "$main" --argjson missing "$missing" \
+    '$c + [$main[] | select(.id | IN($missing[]))]')
+}
+
+# Sets KIL_OTHERS. A commit of another branch counts as handled when that
+# branch had a reminder or an update for it. It also counts when the branch was
+# used in this session and still has the commit: the end of the turn checks it.
+kil_load_others() {
+  local owner owners record
   KIL_OTHERS=$(cat "$KIL_STATE"/branches/*.json 2>/dev/null |
-    jq -cRn --arg b "$KIL_BRANCH" --argjson commits "$KIL_COMMITS" \
-      --arg default "$KIL_DEFAULT" --arg heads "$(git -C "$KIL_TOP" for-each-ref --format='%(refname:lstrip=2)' refs/heads)" '
+    jq -cRn --arg b "$KIL_BRANCH" --argjson commits "$KIL_COMMITS" '
       ($commits | map({(.id): true}) | add // {}) as $here
-      | ($heads | split("\n") | map({(.): true}) | add // {}) as $exists
-      | [inputs | fromjson? | objects | select(.branch != $b)
-         | (.synced, .reminded, (if $b != $default and $exists[.branch // ""] then .own else null end)) | arrays | .[] | strings | select($here[.])]
+      | [inputs | fromjson? | objects | select(.branch != $b) | (.synced, .reminded) | arrays | .[] | strings | select($here[.])]
       | unique')
   [ -n "$KIL_OTHERS" ] || KIL_OTHERS='[]'
+  owners=$(cat "$KIL_STATE"/branches/*.json 2>/dev/null |
+    jq -rRn --arg b "$KIL_BRANCH" --argjson commits "$KIL_COMMITS" --argjson others "$KIL_OTHERS" \
+      --argjson r "$KIL_RECORD" --argjson s "$KIL_SESSION" '
+      ([$commits[].id] - $others - ([$r.old, $r.synced, $r.reminded] | map(arrays) | add // [])) as $open
+      | inputs | fromjson? | objects | select(.branch != $b and (.branch | IN(($s.visited // [])[])))
+      | select(any((.own | arrays | .[]); IN($open[]))) | .branch')
+  while IFS= read -r owner; do
+    [ -n "$owner" ] || continue
+    record=$(kil_read "$(kil_record_file "$owner")")
+    KIL_OTHERS=$(jq -cn --argjson a "$KIL_OTHERS" --argjson r "$record" \
+      --argjson c "$(kil_commits_of "$owner" "$record")" '$a + ($r.own - ($r.own - [$c[].id])) | unique')
+  done <<<"$owners"
 }
 
 kil_save_record() { printf '%s\n' "$KIL_RECORD" | kil_write "$KIL_RECORD_FILE"; }
@@ -302,6 +340,7 @@ kil_mark_reminded() {
 }
 
 kil_mark_own() {
+  [ "$KIL_BRANCH" != "$KIL_DEFAULT" ] || return 0
   kil_record_set "$KIL_JQ_MINE"' .own = mine' --argjson c "$KIL_COMMITS" --argjson others "$KIL_OTHERS"
 }
 

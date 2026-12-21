@@ -85,7 +85,7 @@ use_ticket_branch() { # ticket
 # A write with no ticket belongs to the last folder with work that Linear does
 # not have, else to the last folder. Loads the folder.
 use_ticket_repo() { # ticket or ""
-  local folder first=""
+  local folder first="" branch current
   while IFS= read -r folder; do
     { [ -n "$folder" ] && kil_repo "$folder" && kil_config; } || continue
     first=${first:-$folder}
@@ -103,6 +103,17 @@ use_ticket_repo() { # ticket or ""
     printf '%s\n' "$CWD"
   )
   [ -n "$first" ] && kil_repo "$first" && kil_config || return 1
+  load_all
+  [ -z "$1" ] || return 0
+  # Else the last branch of this session with such work.
+  current=$KIL_BRANCH
+  while IFS= read -r branch; do
+    [ -n "$branch" ] || continue
+    KIL_BRANCH=$branch
+    load_all
+    [ "$(kil_count turn)" -gt 0 ] && return
+  done <<<"$(kil_get "$KIL_SESSION" '(.visited // []) | reverse | .[]')"
+  KIL_BRANCH=$current
   load_all
 }
 
@@ -353,8 +364,9 @@ mute_command() {
   fi
 }
 
-# The agent left a branch: its commits stay the work of that branch, also when
-# the new branch starts from it.
+# Writes down which commits belong to the branch, and to the branch that the
+# agent just left. So they stay its work when another branch starts from it, or
+# after a merge.
 leave_branch() {
   local current=$KIL_BRANCH
   if [ -n "$BEFORE" ] && [ "$BEFORE" != "$KIL_BRANCH" ] && [ "$BEFORE" != "$KIL_DEFAULT" ] &&
@@ -368,6 +380,7 @@ leave_branch() {
     kil_load_commits
     kil_load_record
   fi
+  kil_mark_own
   kil_visit
 }
 

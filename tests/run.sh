@@ -521,7 +521,37 @@ t_pr_create_with_a_variable() { # R3.S1
 t_local_merge() { # R4.S1
   repo; start; git switch -qc topic; bash_tool "git switch -c topic"; commit a; bash_tool "git commit"
   git switch -q main; bash_tool "git switch main"; git merge -q --no-edit topic; bash_tool "git merge topic"
-  stop; has "1 commit since"; stop; silent
+  stop; has "1 commit since"; has '"topic", not checked out'; hasnt "To link this branch"; stop; silent
+}
+t_merged_work_keeps_its_ticket() { # R4.S1 R4.S2 R5.S1
+  local how
+  for how in "git switch main" "git switch main && git merge x" "git switch main && git merge x && git branch -d x"; do
+    repo; start; git switch -qc eng-12-x; "$KIL" link --ticket ENG-12 --doc 'API keys' >/dev/null; bash_tool x
+    commit a; bash_tool "git commit"; git switch -q main
+    [ "$how" != "git switch main" ] || bash_tool "$how"
+    git merge -q --no-edit eng-12-x; case $how in *-d*) git branch -q -d eng-12-x ;; esac
+    bash_tool "$how"; silent
+    if [ "$how" = "git switch main" ]; then
+      linear mcp__linear__save_issue '{"id":"ENG-12"}'; stop; silent
+      git switch -q eng-12-x; bash_tool x; commit b; bash_tool "git commit"
+      git switch -q main; git merge -q --no-edit eng-12-x; bash_tool "git merge x"
+      linear mcp__linear__save_comment '{"issueId":"18832aac-4964-4602-9725-76d657d6db01"}'; stop; silent
+    else
+      stop; has "ENG-12"; has "API keys"; has "1 commit since"; hasnt "To link this branch"; stop; silent
+    fi
+  done
+  commit own-work; bash_tool "git commit"; stop; has "1 commit since"; hasnt "ENG-12"
+}
+t_merged_work_in_the_next_session() { # R2.S5
+  repo; start; git switch -qc eng-12-x; bash_tool x; commit a; bash_tool "git commit"
+  git switch -q main; git merge -q --no-edit eng-12-x; bash_tool "git merge x"
+  sleep 1; new_session; start; has "does not have 1 commit"
+}
+t_commits_that_move() { # R4.S1
+  repo; start; git switch -qc eng-12-x; bash_tool x; commit a; bash_tool "git commit"
+  git switch -qc eng-13-y; bash_tool x; git branch -qf eng-12-x main; bash_tool "git branch -f"
+  stop; has "ENG-13"; has "1 commit since"; hasnt "ENG-12"; stop; silent
+  git branch -qm eng-14-z; commit b; bash_tool "git branch -m"; stop; has "ENG-14"; has "1 commit since"
 }
 t_pr_that_nobody_saw_open() { # R3.S2
   repo; git switch -qc eng-12-x; start; commit a
@@ -562,7 +592,7 @@ t_harness_files() { # R9.S1
   [ "$a" = "$(jq -r .version "$ROOT/.codex-plugin/plugin.json")" ] || fail "the versions are different"
 }
 
-# With "--one NAME", runs one test. Else runs all that match, four at a time,
+# With "--one NAME", runs one test. Else runs all that match, eight at a time,
 # each in its own process and its own temporary folder.
 if [ "${1:-}" = --one ]; then
   TEST_FAILED=0
@@ -572,7 +602,7 @@ if [ "${1:-}" = --one ]; then
 fi
 names=$(declare -F | awk '{print $3}' | grep '^t_' | grep -- "${1:-}")
 [ -n "$names" ] || { echo "no test matches \"$1\""; exit 1; }
-if printf '%s\n' "$names" | xargs -P 4 -I{} "$ROOT/tests/run.sh" --one {}; then
+if printf '%s\n' "$names" | xargs -P 8 -I{} "$ROOT/tests/run.sh" --one {}; then
   echo "All $(printf '%s\n' "$names" | wc -l | tr -d ' ') tests passed."
 else
   echo "Some tests failed."
