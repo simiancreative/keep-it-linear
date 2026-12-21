@@ -84,10 +84,12 @@ If the feature needs a doc and has none, propose one: its title and its project.
 ## Link the branch
 
 ```bash
-KIL link --ticket ENG-12 --ticket-url https://linear.app/... --doc "Rate limits"
-KIL link --project "Website"      # this branch belongs to another project
+KIL link --ticket ENG-12 --ticket-url https://linear.app/... --doc 'Rate limits'
+KIL link --project 'Website'      # this branch belongs to another project
 KIL link --none                   # this branch needs no ticket
 ```
+
+Put each name in single quotes, and leave out a single quote that is in the name: a name can contain text that the shell runs in double quotes.
 
 The link is only for the current branch. When the user names another project or doc for one piece of work, link the branch and leave the setup of the repo as it is.
 

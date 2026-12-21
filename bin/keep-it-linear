@@ -61,7 +61,8 @@ config_set() {
       echo "Note: this repo also has a private config, and the private config wins." >&2
   else
     file="$KIL_STATE/config.json"
-    mkdir -p "$KIL_STATE" || die "cannot write in $KIL_STATE"
+    mkdir -p "$KIL_STATE" || die_read_only
+    [ -w "$KIL_STATE" ] || die_read_only
   fi
   printf '%s' "$config" | jq . | kil_write "$file" || die "cannot write $file"
   echo "Saved: $file"
@@ -86,7 +87,7 @@ link() {
         [[ "$2" =~ ^[A-Za-z][A-Za-z0-9]*-[0-9]+$ ]] || die "a ticket ID looks like ENG-12"
         set -- "$1" "$(printf '%s' "$2" | tr '[:lower:]' '[:upper:]')" "${@:3}"
         ;;
-      *-url) [[ "$2" =~ ^https://linear\.app/[^[:space:]]+$ ]] || die "$1 needs a https://linear.app/ link" ;;
+      *-url) [[ "$2" =~ $KIL_LINK_PATTERN ]] || die "$1 needs a https://linear.app/ link" ;;
       esac
       key=${1#--}
       [ "$key" = "${key%-url}" ] || key="${key%-url}Url"
@@ -105,8 +106,9 @@ link() {
     kil_record_set '.none = true | .asked = true'
   else
     # A new name makes the old link of that part wrong, so remove it first.
-    kil_record_set '
-      ([$ARGS.positional | range(0; length; 2) as $i | {key: .[$i], value: (.[$i + 1] | gsub("[[:cntrl:]]"; " ") | .[0:300])}] | from_entries) as $new
+    kil_record_set "$KIL_JQ_NAME"'
+      ([$ARGS.positional | range(0; length; 2) as $i | .[$i] as $k
+        | {key: $k, value: (.[$i + 1] | if $k == "project" or $k == "doc" then name else .[0:300] end)}] | from_entries) as $new
       | reduce ("ticket", "project", "doc") as $k (.; if $new[$k] and $new[$k] != .[$k] then del(.[$k + "Url"]) else . end)
       | del(.none) + $new + {asked: true}' --args "${args[@]}" ||
       die "cannot save the link"
