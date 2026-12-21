@@ -30,19 +30,24 @@ response_failed() {
   printf '%s\n' "$RESPONSE" | grep -qiE '^(Process exited with code|Exit code:?) [1-9]'
 }
 
-# Finds the folder of a shell command: the last "cd" or "git -C" that names a
-# folder with a set-up repo, else the folder of the hook.
+# Finds the repo of a shell command: the last "cd" or "git -C" that names a
+# folder with a set-up repo, else the folder of the hook. "gh" works in the
+# folder of the shell, so for a pull request only "cd" counts, and a repo with
+# no config is not replaced by another one.
 use_command_repo() {
-  local path dir
+  local path dir words='cd|git -C'
+  [ -z "$PR_LINE" ] || words="cd"
   while IFS= read -r path; do
     path=${path#[\"\']}
     path=${path%[\"\']}
     # shellcheck disable=SC2088  # the text of the command has a literal "~"
     case $path in "~" | "~/"*) path=$HOME${path#"~"} ;; esac
     dir=$(cd "$CWD" && cd "$path" && pwd) || continue
-    kil_repo "$dir" && kil_config && return 0
-  done < <(printf '%s\n' "$1" |
-    grep -oE "(^|[;&|([:space:]])(cd|git -C)[[:space:]]+(\"[^\"]+\"|'[^']+'|[^[:space:];&|)]+)" |
+    kil_repo "$dir" || continue
+    kil_config && return 0
+    [ -z "$PR_LINE" ] || return 1
+  done < <(printf '%s\n' "$COMMAND" |
+    grep -oE "(^|[;&|([:space:]])($words)[[:space:]]+(\"[^\"]+\"|'[^']+'|[^[:space:];&|)]+)" |
     sed -E 's/^[;&|([:space:]]*(cd|git -C)[[:space:]]+//' | sed '1!G;h;$!d')
   kil_repo "$CWD" && kil_config
 }
@@ -60,27 +65,48 @@ load_all() {
 
 # -------------------------------------------------------- a Linear tool call
 
+# Which folder does the write belong to? The one with the ticket of the write.
+# A write with no ticket belongs to the last folder with work that Linear does
+# not have, else to the last folder. Loads the folder.
+use_ticket_repo() { # ticket or ""
+  local folder first=""
+  while IFS= read -r folder; do
+    { [ -n "$folder" ] && kil_repo "$folder" && kil_config; } || continue
+    first=${first:-$folder}
+    load_all
+    if [ -n "$1" ]; then
+      [ "$(kil_ticket)" = "$1" ] && return
+    else
+      [ "$(kil_count behind)" -gt 0 ] && return
+    fi
+    kil_unlock
+  done < <(
+    kil_folders "$SESSION_ID"
+    printf '%s\n' "$CWD"
+  )
+  [ -n "$first" ] && kil_repo "$first" && kil_config || return 1
+  load_all
+}
+
 linear_write() {
-  local action id ticket active
+  local action id="" ticket
   action=$(printf '%s' "${TOOL##*__}" | tr '[:upper:]' '[:lower:]' | tr -d '_-')
+  action=${action#linear}
   printf '%s' "$action" |
-    grep -qE '^(save|create|update|edit|post|bulkupdate)(issue|document|comment|project|projectupdate|statusupdate|milestone|projectmilestone)$' || return
+    grep -qE '^(save|create|add|update|edit|post|bulkupdate)(issue|document|comment|project|projectupdate|statusupdate|milestone|projectmilestone)$' || return
   RESPONSE=$(response_text)
   response_failed && return
   printf '%s\n' "$RESPONSE" | head -n 1 | grep -qiE '^(MCP )?error' && return
 
-  active=$(kil_get_active "$SESSION_ID")
-  { [ -n "$active" ] && kil_repo "$active" && kil_config; } ||
-    { kil_repo "$CWD" && kil_config; } || return
-  load_all
+  id=$(kil_get "$INPUT" '.tool_input | (.id // .issueId // .issue // .issueIdentifier) | strings')
+  ticket=""
+  [[ "$id" =~ ^[A-Za-z][A-Za-z0-9]*-[0-9]+$ ]] && ticket=$(printf '%s' "$id" | tr '[:lower:]' '[:upper:]')
+  use_ticket_repo "$ticket" || return
 
   # A change to another ticket, or a new ticket beside the linked one, does
   # not say anything about the work on this branch.
-  ticket=$(kil_ticket)
-  if [ -n "$ticket" ]; then
-    id=$(kil_get "$INPUT" '.tool_input | (.id // .issueId // .issue // .issueIdentifier) | strings')
-    [[ "$id" =~ ^[A-Za-z][A-Za-z0-9]*-[0-9]+$ ]] &&
-      [ "$(printf '%s' "$id" | tr '[:lower:]' '[:upper:]')" != "$ticket" ] && return
+  if [ -n "$(kil_ticket)" ]; then
+    [ -n "$ticket" ] && [ "$ticket" != "$(kil_ticket)" ] && return
     case $action in
     createissue) return ;;
     saveissue) [ -n "$id" ] || return ;;
@@ -94,66 +120,116 @@ linear_write() {
 
 # --------------------------------------------------------- a shell command
 
-# Sets PR_ACTION and PR_NUMBER for a "gh pr" command that worked.
-pull_request_event() {
-  local line rest
-  PR_ACTION=""
-  PR_NUMBER=""
-  line=$(printf '%s\n' "$COMMAND" |
+# Prints the last "gh pr" command that changes a pull request.
+pull_request_line() {
+  printf '%s\n' "$COMMAND" |
     grep -oE '(^|[;&|(])[[:space:]]*([A-Za-z_]+=[^[:space:]]* )*gh[[:space:]]+((-R|--repo)[[:space:]]+[^[:space:]]+[[:space:]]+)?pr[[:space:]]+(create|ready|merge|close|reopen)([^;&|]*)' |
-    tail -n 1)
-  [ -n "$line" ] || return 1
-  rest=$(printf '%s' "$line" | sed -E 's/.*[[:space:]]pr[[:space:]]+(create|ready|merge|close|reopen)/\1/')
+    tail -n 1
+}
+
+# Is owner/name (or a link to it) a remote of this repo?
+is_this_repo() {
+  local name
+  name=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's#(\.git)?/*$##; s#.*[/:]([^/:]+/[^/]+)$#\1#')
+  git -C "$KIL_TOP" remote -v | awk '{print tolower($2)}' |
+    sed -E 's#(\.git)?/*$##; s#.*[/:]([^/:]+/[^/]+)$#\1#' | grep -qxF -- "$name"
+}
+
+# For a "gh pr" command that worked, sets PR_ACTION, PR_NUMBER and PR_ARG (the
+# pull request that the command names: a number, a link or a branch).
+pull_request_event() {
+  local rest word i repo=""
+  local -a words
+  PR_ACTION="" PR_NUMBER="" PR_ARG=""
+  [ -n "$PR_LINE" ] || return 1
+  rest=$(printf '%s' "$PR_LINE" | sed -E 's/.*[[:space:]]pr[[:space:]]+(create|ready|merge|close|reopen)/\1/')
   printf '%s' "$rest" | grep -qE '(^|[[:space:]])(--help|-h|--disable-auto|--dry-run)([[:space:]]|$)' && return 1
   response_failed && return 1
-  PR_ACTION=${rest%%[[:space:]]*}
+
+  # A quoted text with spaces is never a pull request.
+  read -ra words < <(printf '%s\n' "${PR_LINE#*gh}" |
+    sed -E "s/\"([^\" ]*)\"/\1/g; s/'([^' ]*)'/\1/g; s/\"[^\"]*\"/TEXT/g; s/'[^']*'/TEXT/g")
+  for ((i = 0; i < ${#words[@]}; i++)); do
+    word=${words[i]%)}
+    case $word in
+    -R | --repo) i=$((i + 1)) repo=${words[i]:-} ;;
+    --repo=*) repo=${word#*=} ;;
+    -b | --body | -F | --body-file | -t | --title | --subject | -A | --author-email | --match-head-commit | -c | --comment | *'>') i=$((i + 1)) ;;
+    -* | *'>'* | "" | pr) ;;
+    create | ready | merge | close | reopen) [ -n "$PR_ACTION" ] && PR_ARG=${PR_ARG:-$word} || PR_ACTION=$word ;;
+    *) PR_ARG=${PR_ARG:-$word} ;;
+    esac
+  done
+
   if [ "$PR_ACTION" = create ]; then
+    PR_ARG=""
     printf '%s\n' "$RESPONSE" | grep -qi 'already exists' && return 1
     PR_NUMBER=$(printf '%s\n' "$RESPONSE" | grep -oE 'https://[^[:space:]]+/pull/[0-9]+' | tail -n 1 | grep -oE '[0-9]+$')
     [ -n "$PR_NUMBER" ] || return 1
   else
     printf '%s\n' "$RESPONSE" |
       grep -qiE '^(X |GraphQL:|failed |could not |no pull requests? found|error|HTTP [45]|.*is not mergeable)' && return 1
-    PR_NUMBER=$(printf '%s' "$rest" | grep -oE '[[:space:]](#?[0-9]+|https://[^[:space:]]+/pull/[0-9]+)([[:space:]]|$)' | head -n 1 | grep -oE '[0-9]+[[:space:]]*$' | tr -d '[:space:]')
+    case $PR_ARG in
+    https://*/pull/[0-9]*)
+      repo=${PR_ARG%%/pull/*}
+      PR_NUMBER=$(printf '%s' "${PR_ARG##*/pull/}" | grep -oE '^[0-9]+')
+      ;;
+    "") PR_NUMBER=$(printf '%s\n' "$RESPONSE" | grep -oiE '(pull request [^[:space:]]*#|/pull/)[0-9]+' | tail -n 1 | grep -oE '[0-9]+$') ;;
+    *) PR_NUMBER=$(printf '%s' "$PR_ARG" | grep -oE '^#?[0-9]+$' | tr -d '#') ;;
+    esac
     [ "$PR_ACTION" = ready ] && printf '%s' "$rest" | grep -q -- '--undo' && PR_ACTION=draft
     [ "$PR_ACTION" = merge ] && printf '%s' "$rest" | grep -q -- '--auto' && PR_ACTION=auto
   fi
-  return 0
+  [ -z "$repo" ] || is_this_repo "$repo"
 }
 
-# The branch of a pull request: the record with its number, else the branch
-# from before the command, because "gh pr merge -d" switches to main.
+# Prints the branch of a pull request, or nothing when it is not known.
 pull_request_branch() {
   local file
-  if [ -n "$PR_NUMBER" ] && [ "$PR_ACTION" != create ]; then
+  if [ "$PR_ACTION" = create ]; then
+    printf '%s' "$KIL_BRANCH"
+    return
+  fi
+  if [ -n "$PR_NUMBER" ]; then
     for file in "$KIL_STATE"/branches/*.json; do
       jq -e --arg n "$PR_NUMBER" '(.pr.number | tostring) == $n' "$file" >/dev/null &&
         jq -r .branch "$file" && return
     done
   fi
-  if [ "$PR_ACTION" != create ] && [ -n "$BEFORE" ]; then printf '%s' "$BEFORE"; else printf '%s' "$KIL_BRANCH"; fi
+  if [ -z "$PR_ARG" ]; then
+    # "gh pr merge -d" switches to main, so use the branch from before it.
+    if [ -n "$BEFORE" ] && { [ "$KIL_BRANCH" = "$KIL_DEFAULT" ] ||
+      printf '%s' "$PR_LINE" | grep -qE '[[:space:]](-d|--delete-branch)([[:space:]]|$)'; }; then
+      printf '%s' "$BEFORE"
+    else
+      printf '%s' "$KIL_BRANCH"
+    fi
+  elif [ -z "$PR_NUMBER" ] && { [ -f "$(kil_record_file "$PR_ARG")" ] ||
+    git -C "$KIL_TOP" show-ref --verify --quiet "refs/heads/$PR_ARG"; }; then
+    printf '%s' "$PR_ARG"
+  fi
 }
 
-# Writes the state of the pull request in the record. Sets PR_WHAT and PR_STATE.
-save_pull_request() {
-  local what state=open number
-  number=$(kil_get "$KIL_RECORD" .pr.number)
-  number=${PR_NUMBER:-$number}
+# Sets PR_WHAT and PR_STATE from PR_ACTION.
+pull_request_words() {
+  PR_STATE=open
   case $PR_ACTION in
-  create) what="opened" ;;
-  ready) what="is ready for review" ;;
-  draft) what="is a draft again" ;;
-  reopen) what="opened again" ;;
-  auto) what="merges when its checks pass" ;;
-  merge) what="merged" state=merged ;;
-  close) what="closed with no merge" state=closed ;;
+  create) PR_WHAT="opened" ;;
+  ready) PR_WHAT="is ready for review" ;;
+  draft) PR_WHAT="is a draft again" ;;
+  reopen) PR_WHAT="opened again" ;;
+  auto) PR_WHAT="merges when its checks pass" ;;
+  merge) PR_WHAT="merged" PR_STATE=merged ;;
+  close) PR_WHAT="closed with no merge" PR_STATE=closed ;;
   esac
-  PR_WHAT=$what
-  PR_STATE=$state
-  PR_NUMBER=$number
+}
+
+# Writes the state of the pull request in the record.
+save_pull_request() {
+  PR_NUMBER=${PR_NUMBER:-$(kil_get "$KIL_RECORD" .pr.number)}
   # The default branch has no pull request of its own.
   [ "$KIL_BRANCH" = "$KIL_DEFAULT" ] ||
-    kil_record_set '.pr = {number: ($n | tonumber? // null), state: $s}' --arg n "$number" --arg s "$state"
+    kil_record_set '.pr = {number: ($n | tonumber? // null), state: $s}' --arg n "$PR_NUMBER" --arg s "$PR_STATE"
 }
 
 pull_request_text() {
@@ -174,88 +250,105 @@ pull_request_text() {
   [ "$PR_STATE" = merged ] && echo "Check that the doc describes what shipped."
 }
 
+# The mute command cannot write in a sandbox, and it knows only one repo. So
+# the hook sees the command and stops the reminders of the whole session.
+mute_command() {
+  local line
+  [[ "$SESSION_ID" =~ ^[A-Za-z0-9_-]+$ ]] || return
+  line=$(printf '%s\n' "$COMMAND" | grep -oE '[^[:space:];&|]+[[:space:]]+mute[[:space:]][^;&|]*' |
+    grep -E -- "--session[[:space:]]+[\"']?$SESSION_ID([\"'[:space:])]|\$)" | tail -n 1)
+  [ -n "$line" ] || return
+  if printf '%s' "$line" | grep -q -- '--off'; then
+    kil_set_muted "$SESSION_ID" off
+  else
+    kil_set_muted "$SESSION_ID" on
+  fi
+}
+
 shell_command() {
-  local text="" remote remote_name before_sha asked
+  local text="" help="" before_sha branch
   COMMAND=$(kil_get "$INPUT" '.tool_input.command | if type == "array" then join(" ") else . end')
   RESPONSE=$(response_text)
-  use_command_repo "$COMMAND" || return
+  PR_LINE=$(pull_request_line)
+  mute_command
+  use_command_repo || return
   load_all
   BEFORE=$(printf '%s' "$KIL_SESSION" | jq -r --arg top "$KIL_TOP" '.dirs[$top] // empty')
   kil_session_set '.dirs[$top] = $branch' --arg top "$KIL_TOP" --arg branch "$KIL_BRANCH"
   kil_set_active "$SESSION_ID"
 
-  # The mute command cannot write in a sandbox, so do its work here too.
-  if printf '%s' "$COMMAND" | grep -qE "keep-it-linear[\"']? +mute +--session +[\"']?$SESSION_ID"; then
-    if printf '%s' "$COMMAND" | grep -qE 'mute .*--off'; then
-      kil_session_set '.muted = false'
-    else
-      kil_session_set '.muted = true'
-    fi
-  fi
-
-  remote_name=$(git -C "$KIL_TOP" config "branch.$KIL_BRANCH.remote")
-  remote=$(git -C "$KIL_TOP" rev-parse --verify --quiet "refs/remotes/${remote_name:-origin}/$KIL_BRANCH")
+  kil_load_remote
   before_sha=$(kil_get "$KIL_RECORD" .remote)
-  asked=$(kil_get "$KIL_RECORD" .asked)
-  kil_record_set '.remote = $r' --arg r "$remote"
+  kil_record_set '.remote = $r' --arg r "$KIL_REMOTE"
 
-  if pull_request_event; then
-    local branch
+  pull_request_event || PR_ACTION=""
+  if [ -n "$PR_ACTION" ]; then
+    pull_request_words
     branch=$(pull_request_branch)
-    if [ "$branch" != "$KIL_BRANCH" ]; then
-      kil_save_record
-      KIL_BRANCH=$branch
-      KIL_COMMITS='[]'
-      kil_load_record
+    if [ -z "$branch" ]; then
+      text="keep-it-linear: a pull request $PR_WHAT (${PR_NUMBER:+#}${PR_NUMBER:-$PR_ARG}). It is not known to belong to a branch of this repo. If it has a ticket or a doc in Linear, judge what they need."
+    else
+      if [ "$branch" != "$KIL_BRANCH" ]; then
+        # The commits that came to main with this merge get no second reminder.
+        [ "$PR_ACTION" = merge ] && [ "$KIL_BRANCH" = "$KIL_DEFAULT" ] && kil_mark_reminded
+        kil_save_record
+        KIL_BRANCH=$branch
+        KIL_COMMITS='[]'
+        kil_load_record
+      fi
+      save_pull_request
+      text=$(pull_request_text)
+      help=1
+      kil_set_asked
+      kil_mark_reminded
     fi
-    save_pull_request
-    text=$(pull_request_text)
-    kil_record_set '.asked = true'
-    [ "$KIL_COMMITS" = '[]' ] || kil_mark_reminded
-  elif [ -n "$remote" ] && [ "$remote" != "$before_sha" ] && [ "$(kil_count pushed)" -gt 0 ] &&
-    [ "$remote" = "$(git -C "$KIL_TOP" rev-parse HEAD)" ]; then
+  elif [ -n "$KIL_REMOTE" ] && [ "$KIL_REMOTE" != "$before_sha" ] && [ "$(kil_count pushed)" -gt 0 ] &&
+    [ "$KIL_REMOTE" = "$(git -C "$KIL_TOP" rev-parse HEAD)" ] && kil_was_pushed; then
     text=$(
       printf 'keep-it-linear: you pushed %s that Linear does not have.\n' "$(kil_plural "$(kil_count pushed)" commit)"
       kil_describe
       echo "Judge what is needed: a status, a comment, a doc or project update, a new ticket. Read the ticket first. If nothing is needed, continue."
     )
+    help=1
     # A subagent does not get the text, so the end of the turn asks.
-    [ -n "$AGENT" ] || kil_mark_reminded
-    kil_record_set '.asked = true'
-  elif [ "$BEFORE" != "$KIL_BRANCH" ] && [ "$KIL_BRANCH" != "$KIL_DEFAULT" ] && [ -z "$asked" ]; then
-    TICKET=$(kil_ticket)
+    if [ -z "$AGENT" ]; then
+      kil_mark_reminded
+      kil_set_asked
+    fi
+  elif [ "$KIL_BRANCH" != "$KIL_DEFAULT" ] && ! kil_asked; then
     text=$(
-      if [ -n "$TICKET" ]; then
+      if [ -n "$(kil_ticket)" ]; then
         printf 'keep-it-linear: the branch "%s" belongs to\n' "$KIL_BRANCH"
         kil_describe
         echo "If the work starts now, read the ticket and correct its status if it is wrong."
       else
-        printf 'keep-it-linear: no ticket for the new branch "%s".\n' "$KIL_BRANCH"
+        printf 'keep-it-linear: no ticket for the %sbranch "%s".\n' "${KIL_RECORD_NEW:+new }" "$KIL_BRANCH"
         kil_describe
         echo "If this work needs a ticket, search Linear first, then propose one or ask. If it needs none, say nothing about it."
       fi
     )
-    [ -n "$AGENT" ] || kil_record_set '.asked = true'
+    help=1
+    [ -n "$AGENT" ] || kil_set_asked
   fi
 
   if [ "$(kil_get "$KIL_RECORD" .none)" = true ]; then text=""; fi
   if [ -n "$text" ]; then
-    [ -n "$(kil_ticket)" ] || text="$text
+    [ -z "$help" ] || [ -n "$(kil_ticket)" ] || text="$text
 $(kil_link_help)"
     text="$text
-Use the keep-it-linear update skill for each change.
-$(kil_footer "$SESSION_ID")"
+Use the keep-it-linear update skill for each change."
     if [ -n "$AGENT" ]; then
       # Only the main agent gets reminders. A pull request event has no other
       # trace, so the end of the turn gives its text.
-      [ -n "$PR_ACTION" ] && kil_session_set '.pending = $t' --arg t "$text"
+      [ -n "$PR_ACTION" ] && kil_session_set '.pending = (if .pending then .pending + "\n\n" else "" end) + $t' --arg t "$text"
       text=""
     fi
   fi
   kil_save_record
   kil_save_session
-  kil_muted && return
-  [ -n "$text" ] && kil_emit_context PostToolUse "$text"
+  kil_muted "$SESSION_ID" && return
+  [ -n "$text" ] && kil_emit_context PostToolUse "$text
+$(kil_footer "$SESSION_ID")"
 }
 
 case $TOOL in

@@ -10,6 +10,7 @@ command -v jq >/dev/null || exit 0
 INPUT=$(cat)
 SESSION_ID=$(kil_get "$INPUT" .session_id)
 CWD=$(kil_get "$INPUT" .cwd)
+SOURCE=$(kil_get "$INPUT" .source)
 [ -n "$SESSION_ID" ] || exit 0
 kil_repo "${CWD:-$PWD}" || exit 0
 kil_config || exit 0
@@ -23,22 +24,25 @@ kil_load_session "$SESSION_ID" "$(date +%s)"
 kil_load_commits
 kil_load_record
 # Work from before this session is in the text below, so the end of a turn
-# does not ask for it again. After a compaction the session is not new.
-if [ -n "$KIL_SESSION_NEW" ]; then
-  kil_session_set '.known = [$c[].id]' --argjson c "$KIL_COMMITS"
+# does not ask for it again. A compaction can come in the middle of a turn, so
+# there the work of the turn is not old.
+if [ -n "$KIL_SESSION_NEW" ] || [ "$SOURCE" != compact ]; then
+  kil_session_set '.known = ((.known // []) + [$c[].id] | unique)' --argjson c "$KIL_COMMITS"
 fi
 kil_session_set '.dirs[$top] = $branch' --arg top "$KIL_TOP" --arg branch "$KIL_BRANCH"
-kil_record_set '.asked = true'
+kil_set_asked
+kil_load_remote
+kil_record_set '.remote = $r' --arg r "$KIL_REMOTE"
 kil_save_session
 kil_save_record
 kil_set_active "$SESSION_ID"
 
-kil_muted && exit 0
+kil_muted "$SESSION_ID" && exit 0
 [ "$(kil_get "$KIL_RECORD" .none)" = true ] && exit 0
 
 ticket=$(kil_ticket)
 behind=$(kil_count behind)
-pr=$(kil_get "$KIL_RECORD" '.pr | select(.state == "open") | .number')
+pr=$(kil_get "$KIL_RECORD" '.pr | select(.state == "open") | if .number then "Pull request #\(.number)" else "The pull request of this branch" end')
 text=$(
   if [ -n "$ticket" ]; then
     echo "keep-it-linear: this branch belongs to"
@@ -50,7 +54,7 @@ text=$(
     printf 'Linear does not have %s from before this session. Check if an update is needed.\n' "$(kil_plural "$behind" commit)"
   fi
   if [ -n "$pr" ]; then
-    printf 'Pull request #%s was open when last seen. Check if it merged, then check the status of the ticket.\n' "$pr"
+    printf '%s was open when last seen. Check if it merged, then check the status of the ticket.\n' "$pr"
   fi
   if [ -z "$ticket" ]; then
     echo "If this work needs a ticket, search Linear first, then propose one or ask. For a question, research or a small fix, do nothing and do not mention this."

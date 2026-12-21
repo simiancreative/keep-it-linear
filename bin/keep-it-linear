@@ -103,14 +103,23 @@ link() {
   if [ -n "$clear" ]; then
     kil_record_set 'del(.ticket, .ticketUrl, .project, .projectUrl, .doc, .docUrl, .none)'
   elif [ -n "$none" ]; then
-    kil_record_set '.none = true | .asked = true'
+    kil_record_set '.none = true | .asked = (now | floor)'
   else
-    # A new name makes the old link of that part wrong, so remove it first.
+    # A new name makes the old link of that part wrong, so remove it first. A
+    # new project makes the old doc wrong, and a doc brings its own project.
     kil_record_set "$KIL_JQ_NAME"'
       ([$ARGS.positional | range(0; length; 2) as $i | .[$i] as $k
-        | {key: $k, value: (.[$i + 1] | if $k == "project" or $k == "doc" then name else .[0:300] end)}] | from_entries) as $new
+        | {key: $k, value: (.[$i + 1] | if $k == "project" or $k == "doc" then name else .[0:300] end)}] | from_entries) as $given
+      | (.project // $c.default.project) as $before
+      | [$c.projects[] | select(any(.docs[]; .name == $given.doc)) | .name] as $homes
+      | ($given + if $given.doc and ($given.project | not) and ($homes | length) > 0 and ($homes | index([$before]) | not)
+          then {project: $homes[0]} else {} end) as $new
+      | .doc as $doc
+      | (if $new.project and ($new.doc | not) and $before != "" and $new.project != $before
+          and (any($c.projects[] | select(.name == $new.project) | .docs[]; .name == $doc) | not)
+        then del(.doc, .docUrl) else . end)
       | reduce ("ticket", "project", "doc") as $k (.; if $new[$k] and $new[$k] != .[$k] then del(.[$k + "Url"]) else . end)
-      | del(.none) + $new + {asked: true}' --args "${args[@]}" ||
+      | del(.none) + $new + {asked: (now | floor)}' --argjson c "$KIL_CONFIG" --args "${args[@]}" ||
       die "cannot save the link"
   fi
   kil_save_record || die_read_only
@@ -128,7 +137,7 @@ status_text() {
   [ -n "$(kil_ticket)" ] || echo "  ticket   none"
   behind=$(kil_count behind)
   [ "${behind:-0}" -eq 0 ] || printf '  work     %s that Linear does not have\n' "$(kil_plural "$behind" commit)"
-  pr=$(kil_get "$KIL_RECORD" '.pr | select(.state) | "#\(.number) \(.state)"')
+  pr=$(kil_get "$KIL_RECORD" '.pr | select(.state) | "\(if .number then "#\(.number) " else "" end)\(.state)"')
   [ -z "$pr" ] || printf '  pull request  %s, when last seen\n' "$pr"
 }
 

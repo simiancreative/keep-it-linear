@@ -141,9 +141,9 @@ kil_record_file() { printf '%s/branches/%s.json' "$KIL_STATE" "$(kil_encode "${1
 
 # ---------------------------------------------------------------- session
 
-# The folder where the agent works can be different from the folder of the
-# session, for example a worktree. A small file in the plugin's data folder
-# keeps the last one for each session.
+# The agent can work in other folders than the folder of the session, for
+# example in a worktree or in a second repo. A small file in the plugin's data
+# folder keeps the last five for each session, newest first.
 kil_pointer_file() {
   local data=${CLAUDE_PLUGIN_DATA:-${PLUGIN_DATA:-${TMPDIR:-/tmp}/keep-it-linear-$(id -u)}}
   printf '%s/active/%s' "$data" "$(kil_encode "$1")"
@@ -152,10 +152,19 @@ kil_pointer_file() {
 kil_set_active() {
   local file
   file=$(kil_pointer_file "$1")
-  mkdir -p "${file%/*}" && printf '%s\n' "$KIL_TOP" >"$file"
+  mkdir -p "${file%/*}" &&
+    { printf '%s\n' "$KIL_TOP" && grep -Fvx -- "$KIL_TOP" "$file" 2>/dev/null | head -n 4; } | kil_write "$file"
 }
 
-kil_get_active() { cat "$(kil_pointer_file "$1")" 2>/dev/null; }
+kil_folders() { cat "$(kil_pointer_file "$1")" 2>/dev/null; }
+
+# "on" or "off" for the whole session, in each repo. The hook writes it, because
+# the command does not know the data folder of the plugin.
+kil_set_muted() {
+  local file
+  file="$(kil_pointer_file "$1").muted"
+  mkdir -p "${file%/*}" && echo "$2" >"$file"
+}
 
 # When did the session start? The transcript knows. Used when the plugin sees
 # a repo for the first time in the middle of a session.
@@ -187,13 +196,18 @@ kil_session_set() {
   next=$(printf '%s' "$KIL_SESSION" | jq -c "$filter" "$@") && KIL_SESSION=$next
 }
 
-kil_muted() { [ "$(kil_get "$KIL_SESSION" .muted)" = true ]; }
+# $1 session id. Needs the session of a repo.
+kil_muted() {
+  case $(cat "$(kil_pointer_file "$1").muted" 2>/dev/null) in on) return 0 ;; off) return 1 ;; esac
+  [ "$(kil_get "$KIL_SESSION" .muted)" = true ]
+}
 
 # ---------------------------------------------------------------- commits
 
 # Sets KIL_COMMITS: a JSON array of {id, t} for the work on the branch, newest
-# first. The id is the patch ID, which stays the same after a rebase. Merges
-# and commits of the default branch are not work of this branch.
+# first. A rebase changes neither of them: the id is the patch ID with no
+# context lines, and t is the author time. Merges and commits of the default
+# branch are not work of this branch.
 kil_load_commits() {
   local list ids email ref
   local -a range
@@ -202,7 +216,7 @@ kil_load_commits() {
     # here with a pull. Only the user's own local commits are work.
     email=$(git -C "$KIL_TOP" config user.email)
     list=$(git -C "$KIL_TOP" log --no-show-signature --no-merges -n "$KIL_MAX_COMMITS_DEFAULT" \
-      --format='%H %ct %ae %ce' HEAD -- 2>/dev/null |
+      --format='%H %at %ae %ce' HEAD -- 2>/dev/null |
       awk -v me="$email" '$3 == me && $4 != "noreply@github.com" { print $1, $2 }')
   else
     range=(HEAD --not)
@@ -210,12 +224,12 @@ kil_load_commits() {
       git -C "$KIL_TOP" show-ref --verify --quiet "$ref" && range+=("$ref")
     done
     list=$(git -C "$KIL_TOP" log --no-show-signature --no-merges -n "$KIL_MAX_COMMITS" \
-      --format='%H %ct' "${range[@]}" -- 2>/dev/null)
+      --format='%H %at' "${range[@]}" -- 2>/dev/null)
   fi
   KIL_COMMITS='[]'
   [ -n "$list" ] || return 0
   ids=$(printf '%s\n' "$list" | cut -d' ' -f1 |
-    git -C "$KIL_TOP" diff-tree --stdin --root -p --no-ext-diff --no-textconv --no-color |
+    git -C "$KIL_TOP" diff-tree --stdin --root -p -U0 --no-ext-diff --no-textconv --no-color |
     git patch-id --stable)
   KIL_COMMITS=$(jq -cn --arg ids "$ids" --arg list "$list" '
     ($ids | split("\n") | map(select(. != "") | split(" ") | {key: .[1], value: .[0]}) | from_entries) as $id
@@ -225,8 +239,12 @@ kil_load_commits() {
 # ---------------------------------------------------------------- record
 
 # Loads KIL_RECORD for the branch. A new record puts each commit from before
-# the session into "synced", so that old work gives no reminder.
-# Sets KIL_RECORD_NEW=1 for a new record. Needs the session and the commits.
+# the session into "old", so that old work gives no reminder.
+#   synced    in a Linear update of this branch
+#   reminded  the agent had a reminder for it
+# Sets KIL_RECORD_NEW=1 for a new record, and KIL_OTHERS: the commits that
+# another branch already handled, for example before a merge to main or below
+# a stacked branch. Needs the session and the commits.
 kil_load_record() {
   KIL_RECORD_FILE=$(kil_record_file)
   KIL_RECORD=$(kil_read "$KIL_RECORD_FILE")
@@ -235,8 +253,14 @@ kil_load_record() {
     KIL_RECORD_NEW=1
     KIL_RECORD=$(jq -cn --arg b "$KIL_BRANCH" --argjson commits "$KIL_COMMITS" \
       --argjson started "$(kil_get "$KIL_SESSION" .started)" \
-      '{branch: $b, synced: [$commits[] | select(.t < $started) | .id], reminded: []}')
+      '{branch: $b, old: [$commits[] | select(.t < $started) | .id], synced: [], reminded: []}')
   fi
+  KIL_OTHERS=$(cat "$KIL_STATE"/branches/*.json 2>/dev/null |
+    jq -cRn --arg b "$KIL_BRANCH" --argjson commits "$KIL_COMMITS" '
+      ($commits | map({(.id): true}) | add // {}) as $here
+      | [inputs | fromjson? | objects | select(.branch != $b) | (.synced, .reminded) | arrays | .[] | strings | select($here[.])]
+      | unique')
+  [ -n "$KIL_OTHERS" ] || KIL_OTHERS='[]'
 }
 
 kil_save_record() { printf '%s\n' "$KIL_RECORD" | kil_write "$KIL_RECORD_FILE"; }
@@ -248,25 +272,56 @@ kil_record_set() {
 }
 
 # How many commits does Linear not have?
-#   behind   not in the last Linear update
+#   behind   not in a Linear update
 #   pushed   behind, and with no reminder yet
 #   turn     behind, with no reminder yet, and made in this session
 kil_count() {
-  jq -rn --arg what "$1" --argjson commits "$KIL_COMMITS" --argjson r "$KIL_RECORD" --argjson s "$KIL_SESSION" '
-    [ $commits[] | . as $c
-      | select(($r.synced // []) | index([$c.id]) | not)
-      | select($what == "behind" or (($r.reminded // []) | index([$c.id]) | not))
-      | select($what != "turn" or ($c.t >= $s.started and (($s.known // []) | index([$c.id]) | not)))
-    ] | length'
+  jq -rn --arg what "$1" --argjson commits "$KIL_COMMITS" --argjson others "$KIL_OTHERS" \
+    --argjson r "$KIL_RECORD" --argjson s "$KIL_SESSION" '
+    ([$r.old, $r.synced, $others, (if $what == "behind" then [] else $r.reminded end),
+      (if $what == "turn" then $s.known else [] end)] | map(arrays) | add) as $done
+    | [$commits[] | select(.id | IN($done[]) | not) | select($what != "turn" or .t >= $s.started)] | length'
 }
 
+# The lists only grow (to 1000), because a merge or a reset can take commits
+# out of the branch, and they can come back on another one.
+KIL_JQ_MINE='def mine: ([.old, .synced, .reminded, $others] | map(arrays) | add) as $done
+  | [$c[].id | select(IN($done[]) | not)];'
+
 kil_mark_reminded() {
-  kil_record_set '.reminded = [$c[].id]' --argjson c "$KIL_COMMITS"
+  kil_record_set "$KIL_JQ_MINE"' .reminded = ((.reminded // []) + mine)[-1000:]' \
+    --argjson c "$KIL_COMMITS" --argjson others "$KIL_OTHERS"
 }
 
 kil_mark_synced() {
-  kil_record_set '.synced = [$c[].id] | .reminded = [] | .lastUpdate = $now' \
-    --argjson c "$KIL_COMMITS" --argjson now "$(date +%s)"
+  kil_record_set "$KIL_JQ_MINE"' .synced = ((.synced // []) + (.reminded // []) + mine)[-1000:]
+    | .reminded = [] | .lastUpdate = $now' \
+    --argjson c "$KIL_COMMITS" --argjson others "$KIL_OTHERS" --argjson now "$(date +%s)"
+}
+
+# The agent gets the text about the link of a branch once in each session. A
+# link that the agent made in this session needs no text.
+kil_asked() {
+  jq -en --arg b "$KIL_BRANCH" --argjson s "$KIL_SESSION" --argjson r "$KIL_RECORD" \
+    '$s.asked[$b] == true or (($r.asked | numbers) // 0) >= $s.started' >/dev/null 2>&1
+}
+
+kil_set_asked() { kil_session_set '.asked[$b] = true' --arg b "$KIL_BRANCH"; }
+
+# Sets KIL_REMOTE: the commit of the branch on the remote, as git last saw it.
+kil_load_remote() {
+  local name
+  name=$(git -C "$KIL_TOP" config "branch.$KIL_BRANCH.remote")
+  KIL_REMOTE_REF="refs/remotes/${name:-origin}/$KIL_BRANCH"
+  KIL_REMOTE=$(git -C "$KIL_TOP" rev-parse --verify --quiet "$KIL_REMOTE_REF")
+}
+
+# Was the last change of the remote branch a push from here, in this session?
+# A pull or a fetch also moves it, but the reflog of git knows the difference.
+kil_was_pushed() {
+  local line pattern='@\{([0-9]+)\} update by push'
+  line=$(git -C "$KIL_TOP" log -g -1 --date=unix --format='%gd %gs' "$KIL_REMOTE_REF" -- 2>/dev/null)
+  [[ "$line" =~ $pattern ]] && [ "${BASH_REMATCH[1]}" -ge "$(kil_get "$KIL_SESSION" .started)" ]
 }
 
 # The ticket of the branch: from the link, else from the branch name.

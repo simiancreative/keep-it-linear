@@ -131,7 +131,7 @@ t_untrusted_git_config() {
   bash_tool "cd x && ls"; CWD="$R/x" bash_tool ls
   [ ! -e pwned ] || fail "a nested bare repo ran a program"
   # The same program in the config of a normal repo.
-  git config core.fsmonitor "$BASE/run-$N"; commit b; rm -f pwned
+  git config core.fsmonitor "$BASE/run-$N"; commit b 2>/dev/null; rm -f pwned
   start; bash_tool ls; stop
   [ ! -e pwned ] || fail "the file monitor ran"
 }
@@ -361,6 +361,116 @@ t_subagent() {
   repo; git switch -qc eng-12-x; start; commit a; git push -q -u origin eng-12-x 2>/dev/null
   bash_tool "git push" "" '{"agent_id":"a1"}'; silent; stop; has "1 commit"
   bash_tool "gh pr create" "$PR" '{"agent_id":"a1"}'; silent; stop; has "a pull request opened"; stop; silent
+}
+t_pr_in_another_repo() { # R3.S1
+  repo; git switch -qc eng-12-x; start
+  git init -q "$R-other"; (cd "$R-other" && commit x)
+  bash_tool "cd $R-other && gh pr create --fill" "$PR"; silent
+  bash_tool "gh pr merge 7 -R other/thing"; silent
+  bash_tool "gh pr merge https://github.com/other/thing/pull/7"; silent
+  git remote add gh git@github.com:Own/Thing.git
+  bash_tool "gh pr create -R own/thing" "$PR"; has "opened for ENG-12"
+  bash_tool "gh pr merge https://github.com/own/thing/pull/7 2>&1"; has "merged for ENG-12"
+}
+t_pr_of_other_work() { # R3.S2
+  repo; git switch -qc eng-12-x; start; commit a; bash_tool "gh pr create" "$PR"
+  bash_tool "gh pr merge 99 --squash"; has "merged (#99)"; hasnt "ENG-12"
+  bash_tool "gh pr close dependabot/x"; has "closed with no merge (dependabot/x)"; hasnt "ENG-12"
+  [ "$(record .pr.number eng-12-x)/$(record .pr.state eng-12-x)" = 7/open ] || fail "the record changed"
+  git branch eng-13-y; bash_tool 'gh pr ready "eng-13-y"'; has "ready for review for ENG-13"
+  git switch -q eng-13-y; bash_tool 'gh pr merge --squash -t "a title" --body "some text"'; has "merged for ENG-13"
+}
+t_pr_with_no_number() { # R2.S5
+  repo; git switch -qc eng-12-x; start; commit a
+  bash_tool "gh pr ready"; has "ready for review for ENG-12"
+  new_session; start; has "The pull request of this branch was open"
+  OUT=$("$KIL" status); has "pull request  open"
+  bash_tool "gh pr create --fill && gh pr merge --auto --squash" "$PR"
+  new_session; start; has "Pull request #7 was open"
+}
+t_merge_to_main() { # R3.S3 R4.S4
+  repo; git switch -qc eng-12-x; start; commit a; bash_tool "gh pr create" "$PR"
+  git switch -q main; git merge -q --no-ff --no-edit eng-12-x
+  bash_tool "gh pr merge --merge --delete-branch"; has "merged for ENG-12"; stop; silent
+  git switch -qc eng-13-y; commit b; bash_tool "git commit"; stop; has "1 commit since"
+}
+t_stacked_branch() { # R4.S4
+  repo; git switch -qc eng-12-x; start; commit a; stop; has "1 commit"
+  git switch -qc eng-13-y; bash_tool x; has "ENG-13"; stop; silent
+  commit b; stop; has "1 commit since"
+  linear mcp__linear__save_issue '{"id":"ENG-13"}'
+  git switch -q eng-12-x; new_session; sleep 1; start; has "does not have 1 commit"
+}
+t_rebase_near_a_change() { # R4.S5
+  repo; seq 1 12 >f; git add f; git commit -qm f
+  git switch -qc eng-12-x; sed -i.bak 's/^6$/six/' f; rm f.bak; git commit -qam six; start; stop; silent
+  sleep 1; git switch -q main; sed -i.bak 's/^4$/four/' f; rm f.bak; git commit -qam four
+  git switch -q eng-12-x; git rebase -q main || fail "no clean rebase"; stop; silent
+  linear mcp__linear__save_issue '{"id":"ENG-12"}'
+  new_session; start; hasnt "does not have"
+}
+t_switch_in_a_later_session() { # R3.S5
+  repo; git switch -qc topic; start; git switch -q main; new_session; start
+  git switch -q topic; bash_tool "git switch topic"; has 'no ticket for the branch "topic"'
+  bash_tool ls; silent
+  git switch -qc other; "$KIL" link --ticket ENG-4 >/dev/null; bash_tool "keep-it-linear link --ticket ENG-4"; silent
+}
+t_subagent_makes_a_branch() {
+  repo; start; git switch -qc topic; bash_tool "git switch -c topic" "" '{"agent_id":"a1"}'; silent
+  bash_tool ls; has "no ticket"
+}
+t_pull_is_not_a_push() { # R3.S6
+  repo; git switch -qc eng-12-x; commit a; git push -q -u origin eng-12-x 2>/dev/null; start
+  git clone -q "$R.git" "$R-mate" 2>/dev/null; (cd "$R-mate" && git switch -q eng-12-x && commit b && git push -q 2>/dev/null)
+  git pull -q --ff-only 2>/dev/null; bash_tool "git pull"; silent
+  commit c; git push -q 2>/dev/null; bash_tool "git push"; has "you pushed"
+}
+t_push_before_the_session() { # R3.S6
+  repo; git switch -qc eng-12-x; start; commit a; git push -q -u origin eng-12-x 2>/dev/null
+  sleep 1; new_session; start; has "does not have 1 commit"; bash_tool ls; silent
+}
+t_community_tool_names() { # R5.S3
+  for tool in mcp__linear__linear_update_issue mcp__linear__linear_add_comment mcp__linear__add_comment; do
+    repo; git switch -qc eng-12-x; start; commit a; linear $tool '{"id":"ENG-12"}'; stop; silent
+  done
+}
+t_link_another_project() { # R2.S4
+  repo; git switch -qc topic
+  "$KIL" link --doc 'Rate limits' >/dev/null
+  OUT=$("$KIL" link --project Website); has "Website"; hasnt "Rate limits"
+  OUT=$("$KIL" link --doc 'Rate limits'); has "API platform"; has "Rate limits"; hasnt "Website"
+  OUT=$("$KIL" link --project Website --doc 'Rate limits'); has "Website"; has "Rate limits"
+}
+t_mute_each_repo() { # R7.S3
+  repo; first=$R; git switch -qc eng-1-a; repo; S=both; git switch -qc eng-2-b
+  start; (cd "$R" && "$KIL" mute --session both >/dev/null); bash_tool "'$KIL' mute --session both"; silent
+  cd "$first" || return; commit a; bash_tool "git commit"; silent; stop; silent; start; silent
+  bash_tool 'KIL=x; "$KIL" mute --off --session "both"'; commit a2; stop; has "ENG-1"
+  bash_tool "'$KIL' mute --session both-2"; commit b; stop; has "1 commit"
+}
+t_pending_and_new_commits() {
+  repo; git switch -qc eng-12-x; start; git worktree add -q -b eng-13-w "$R-wt" 2>/dev/null
+  bash_tool "cd $R-wt && gh pr create" "$PR" '{"agent_id":"a1"}'; silent
+  commit a; bash_tool "git commit"; stop
+  has "a pull request opened for ENG-13"; has "does not have this work yet"; has "ENG-12"; has "1 commit since"
+  stop; silent
+}
+t_two_folders() { # R4.S1 R5.S1
+  repo; git switch -qc eng-12-x; start; git worktree add -q -b eng-9-w "$R-wt" 2>/dev/null
+  (cd "$R-wt" && commit w); bash_tool "cd $R-wt && git commit"; has "ENG-9"; bash_tool ls
+  stop; has "ENG-9"; has "1 commit since"; stop; silent
+  (cd "$R-wt" && commit w2); bash_tool "cd $R-wt && git commit"; commit a; bash_tool "git commit"
+  linear mcp__linear__save_issue '{"id":"ENG-9"}'
+  stop; has "ENG-12"; hasnt "ENG-9"
+  (cd "$R-wt" && commit w3); bash_tool "cd $R-wt && git commit"; linear mcp__linear__save_issue '{"id":"ENG-12"}'
+  bash_tool ls; linear mcp__linear__save_document '{"id":"some-doc"}'; stop; silent
+}
+t_resume_after_own_commit() { # R4.S4
+  repo; git switch -qc eng-12-x; start; commit a; start resume; has "does not have 1 commit"; stop; silent
+  commit b; start compact; stop; has "1 commit since"
+}
+t_file_with_the_name_head() {
+  repo; git switch -qc eng-12-x; start; echo x >HEAD; commit a; stop; has "1 commit"
 }
 t_harness_files() { # R9.S1
   local a b
