@@ -31,6 +31,7 @@ if [ -n "$KIL_SESSION_NEW" ] || [ "$SOURCE" != compact ]; then
 fi
 kil_session_set '.dirs[$top] = $branch' --arg top "$KIL_TOP" --arg branch "$KIL_BRANCH"
 kil_set_asked
+kil_visit
 kil_load_remote
 kil_record_set '.remote = $r' --arg r "$KIL_REMOTE"
 kil_save_session

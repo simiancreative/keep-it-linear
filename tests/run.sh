@@ -472,6 +472,70 @@ t_resume_after_own_commit() { # R4.S4
 t_file_with_the_name_head() {
   repo; git switch -qc eng-12-x; start; echo x >HEAD; commit a; stop; has "1 commit"
 }
+t_prepared_files_run_nothing() {
+  repo; git switch -qc eng-12-x; start
+  jq -c --arg x "a[\$(touch $R/pwned)]" '.lastUpdate = $x' .git/keep-it-linear/branches/eng-12-x.json >"$R-x"
+  cp "$R-x" .git/keep-it-linear/branches/eng-12-x.json
+  start; has "ENG-12"; "$KIL" status >/dev/null; commit a; stop; has "1 commit"
+  [ ! -e pwned ] || fail "a text in the record ran"
+  # A signed commit, and a repo config that starts a program to check it.
+  printf '#!/bin/bash\ntouch "%s"\n' "$R/pwned" >"$BASE/gpg-$N"; chmod +x "$BASE/gpg-$N"
+  commit b; git cat-file commit HEAD | awk '!d && /^$/ {print "gpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----"; d=1} {print}' >"$R-c"
+  git reset -q --soft "$(git hash-object -t commit -w "$R-c")"; git push -q -u origin eng-12-x 2>/dev/null
+  git config log.showSignature true; git config gpg.program "$BASE/gpg-$N"; rm -f pwned
+  bash_tool "git push"; has "you pushed"
+  [ ! -e pwned ] || fail "the signature program ran"
+}
+t_switch_before_the_end() { # R4.S1
+  repo; git switch -qc eng-12-x; start; commit a; bash_tool "git commit"
+  git switch -q main; bash_tool "git switch main"; stop; has "ENG-12"; has "1 commit since"; stop; silent
+  git switch -q eng-12-x; bash_tool x; commit b; git switch -qc eng-13-y; bash_tool "git switch -c eng-13-y"
+  commit c; git push -q -u origin eng-13-y 2>/dev/null; bash_tool "git push"; has "you pushed 1 commit"; has "ENG-13"
+  stop; has "ENG-12"; has "1 commit since"; hasnt "ENG-13"; stop; silent
+}
+t_write_from_another_branch() { # R5.S1
+  repo; git switch -qc eng-12-x; start; commit a; bash_tool "gh pr create" "$PR"
+  git switch -q main; bash_tool "git switch main"; commit m; linear mcp__linear__save_issue '{"id":"ENG-12"}'
+  [ -n "$(record '.lastUpdate // empty' eng-12-x)" ] || fail "no update for the branch"
+  [ -z "$(record '.lastUpdate // empty' main)" ] || fail "main counts as updated"
+  stop; has "1 commit since"; hasnt "ENG-12"
+  git switch -q eng-12-x; new_session; start; hasnt "does not have"; has "just now"
+  git switch -qc eng-13-y; bash_tool x; linear mcp__linear__save_comment '{"issueId":"ENG-12"}'
+  [ -z "$(record '.lastUpdate // empty' eng-13-y)" ] || fail "the wrong branch counts as updated"
+}
+t_pr_create_with_head() { # R3.S1
+  repo; git switch -qc eng-12-x; start; commit a; git switch -qc eng-13-y main; bash_tool x; commit b
+  bash_tool "gh pr create --head me:eng-12-x --fill" "$PR"; has "opened for ENG-12"; hasnt "ENG-13"
+  [ "$(record .pr.number eng-12-x)" = 7 ] || fail "no number on the branch"
+  stop; has "ENG-13"; hasnt "ENG-12"
+}
+t_pr_that_nobody_saw_open() { # R3.S2
+  repo; git switch -qc eng-12-x; start; commit a
+  bash_tool "gh pr merge 7"; has "merged (#7)"; has "If it is the pull request for ENG-12"; has "describes what shipped"; stop; silent
+  bash_tool "gh pr ready"; bash_tool "gh pr close 7"; has "closed with no merge for ENG-12"
+  [ "$(record .pr.state eng-12-x)" = closed ] || fail "still open"
+}
+t_amend() { # R4.S1
+  repo; git switch -qc eng-12-x; start; commit a; stop; has "1 commit"; sleep 1; new_session; start; stop; silent
+  echo more >>a.txt; git commit -qa --amend --no-edit; stop; has "1 commit since"; stop; silent
+}
+t_pr_command_forms() { # R3.S2
+  repo; git switch -qc eng-12-x; start; bash_tool "gh pr create" "$PR"
+  local form
+  while IFS= read -r form; do
+    bash_tool "$(printf '%b' "$form")"; has "for ENG-12"; hasnt "not known"
+  done <<'EOF'
+gh pr merge --squash \\\n  --delete-branch
+gh pr merge --squash --body "Fix the limit & the docs; it's done"
+gh pr close --comment "Not needed now.\nSee the \\"chat\\" | log"
+gh pr merge --squash --body "$(cat <<'X'\nIt's "one" & two\nX\n)" --delete-branch
+gh pr merge --squash --body-file - <<X\nit's; text\nX
+# don't wait\ngh pr merge --squash 2>&1 | tail -3
+EOF
+  bash_tool "$(printf 'gh pr merge 7 \\\n  --auto --squash')"; has "merges when its checks pass"
+  bash_tool 'URL="$(gh pr create --title "a b" --fill)"; echo $URL' "$PR"; has "opened for ENG-12"
+  bash_tool "$(printf 'cat <<X\ngh pr merge 7\nX')"; silent
+}
 t_harness_files() { # R9.S1
   local a b
   a=$(jq -S '[.hooks | to_entries[] | {e: .key, h: [.value[].hooks[].command]}]' "$ROOT/hooks/claude.json")

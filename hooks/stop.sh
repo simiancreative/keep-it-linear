@@ -14,11 +14,12 @@ SESSION_ID=$(kil_get "$INPUT" .session_id)
 CWD=$(kil_get "$INPUT" .cwd)
 [ -n "$SESSION_ID" ] || exit 0
 
-# Adds the text for one folder to TEXT.
+# Adds the text for one branch to TEXT. $1 folder, $2 branch
 TEXT=""
-check_repo() {
+check_branch() {
   local count part
   kil_repo "$1" && kil_config && kil_lock || return
+  KIL_BRANCH=$2
   kil_load_session "$SESSION_ID" "$(kil_transcript_start "$(kil_get "$INPUT" .transcript_path)" || date +%s)"
   kil_muted "$SESSION_ID" && return
   kil_load_commits
@@ -48,11 +49,26 @@ check_repo() {
 }$part"
 }
 
-# The work of the turn can be in more than one folder.
+# The work of the turn can be in more than one folder, and on a branch that the
+# agent left. The oldest branch is first, so that a branch that starts from it
+# does not get its commits.
+DONE=$'\n'
+check_folder() {
+  local branch current branches
+  kil_repo "$1" && kil_config || return
+  current=$KIL_BRANCH
+  branches=$(kil_get "$(kil_read "$KIL_STATE/sessions/$(kil_encode "$SESSION_ID").json")" '.visited[]?')
+  while IFS= read -r branch; do
+    [ -n "$branch" ] || continue
+    case $DONE in *$'\n'"$KIL_STATE $branch"$'\n'*) continue ;; esac
+    DONE="$DONE$KIL_STATE $branch"$'\n'
+    [ "$branch" = "$current" ] || git -C "$KIL_TOP" show-ref --verify --quiet "refs/heads/$branch" || continue
+    check_branch "$1" "$branch"
+    kil_unlock
+  done <<<"$branches"$'\n'"$current"
+}
 while IFS= read -r folder; do
-  [ -n "$folder" ] || continue
-  check_repo "$folder"
-  kil_unlock
+  [ -z "$folder" ] || check_folder "$folder"
 done < <(
   kil_folders "$SESSION_ID"
   printf '%s\n' "$CWD"

@@ -23,6 +23,7 @@ kil_git_setting() {
 }
 kil_git_setting safe.bareRepository explicit
 kil_git_setting core.fsmonitor false
+kil_git_setting log.showSignature false
 
 # ---------------------------------------------------------------- repo
 
@@ -204,27 +205,28 @@ kil_muted() {
 
 # ---------------------------------------------------------------- commits
 
-# Sets KIL_COMMITS: a JSON array of {id, t} for the work on the branch, newest
-# first. A rebase changes neither of them: the id is the patch ID with no
-# context lines, and t is the author time. Merges and commits of the default
-# branch are not work of this branch.
+# Sets KIL_COMMITS: a JSON array of {id, t, c} for the work on KIL_BRANCH,
+# newest first. The id is the patch ID with no context lines, and t is the
+# author time: a rebase changes neither of them. c is the commit time, which an
+# amend changes. Merges and commits of the default branch are not work of this
+# branch. The branch does not have to be checked out.
 kil_load_commits() {
-  local list ids email ref
+  local list ids email ref head="refs/heads/$KIL_BRANCH"
   local -a range
   if [ "$KIL_BRANCH" = "$KIL_DEFAULT" ]; then
     # Other people's commits, and pull requests that GitHub merged, arrive
     # here with a pull. Only the user's own local commits are work.
     email=$(git -C "$KIL_TOP" config user.email)
     list=$(git -C "$KIL_TOP" log --no-show-signature --no-merges -n "$KIL_MAX_COMMITS_DEFAULT" \
-      --format='%H %at %ae %ce' HEAD -- 2>/dev/null |
-      awk -v me="$email" '$3 == me && $4 != "noreply@github.com" { print $1, $2 }')
+      --format='%H %at %ct %ae %ce' "$head" -- 2>/dev/null |
+      awk -v me="$email" '$4 == me && $5 != "noreply@github.com" { print $1, $2, $3 }')
   else
-    range=(HEAD --not)
+    range=("$head" --not)
     for ref in "refs/heads/$KIL_DEFAULT" "refs/remotes/origin/$KIL_DEFAULT"; do
       git -C "$KIL_TOP" show-ref --verify --quiet "$ref" && range+=("$ref")
     done
     list=$(git -C "$KIL_TOP" log --no-show-signature --no-merges -n "$KIL_MAX_COMMITS" \
-      --format='%H %at' "${range[@]}" -- 2>/dev/null)
+      --format='%H %at %ct' "${range[@]}" -- 2>/dev/null)
   fi
   KIL_COMMITS='[]'
   [ -n "$list" ] || return 0
@@ -233,7 +235,7 @@ kil_load_commits() {
     git patch-id --stable)
   KIL_COMMITS=$(jq -cn --arg ids "$ids" --arg list "$list" '
     ($ids | split("\n") | map(select(. != "") | split(" ") | {key: .[1], value: .[0]}) | from_entries) as $id
-    | [$list | split("\n")[] | select(. != "") | split(" ") | {id: $id[.[0]], t: (.[1] | tonumber)} | select(.id)]')
+    | [$list | split("\n")[] | select(. != "") | split(" ") | {id: $id[.[0]], t: (.[1] | tonumber), c: (.[2] | tonumber)} | select(.id)]')
 }
 
 # ---------------------------------------------------------------- record
@@ -242,6 +244,8 @@ kil_load_commits() {
 # the session into "old", so that old work gives no reminder.
 #   synced    in a Linear update of this branch
 #   reminded  the agent had a reminder for it
+#   own       on this branch when the agent left it, so a branch that starts
+#             from here does not count it
 # Sets KIL_RECORD_NEW=1 for a new record, and KIL_OTHERS: the commits that
 # another branch already handled, for example before a merge to main or below
 # a stacked branch. Needs the session and the commits.
@@ -256,9 +260,12 @@ kil_load_record() {
       '{branch: $b, old: [$commits[] | select(.t < $started) | .id], synced: [], reminded: []}')
   fi
   KIL_OTHERS=$(cat "$KIL_STATE"/branches/*.json 2>/dev/null |
-    jq -cRn --arg b "$KIL_BRANCH" --argjson commits "$KIL_COMMITS" '
+    jq -cRn --arg b "$KIL_BRANCH" --argjson commits "$KIL_COMMITS" \
+      --arg heads "$(git -C "$KIL_TOP" for-each-ref --format='%(refname:lstrip=2)' refs/heads)" '
       ($commits | map({(.id): true}) | add // {}) as $here
-      | [inputs | fromjson? | objects | select(.branch != $b) | (.synced, .reminded) | arrays | .[] | strings | select($here[.])]
+      | ($heads | split("\n") | map({(.): true}) | add // {}) as $exists
+      | [inputs | fromjson? | objects | select(.branch != $b)
+         | (.synced, .reminded, (if $exists[.branch // ""] then .own else null end)) | arrays | .[] | strings | select($here[.])]
       | unique')
   [ -n "$KIL_OTHERS" ] || KIL_OTHERS='[]'
 }
@@ -280,7 +287,7 @@ kil_count() {
     --argjson r "$KIL_RECORD" --argjson s "$KIL_SESSION" '
     ([$r.old, $r.synced, $others, (if $what == "behind" then [] else $r.reminded end),
       (if $what == "turn" then $s.known else [] end)] | map(arrays) | add) as $done
-    | [$commits[] | select(.id | IN($done[]) | not) | select($what != "turn" or .t >= $s.started)] | length'
+    | [$commits[] | select(.id | IN($done[]) | not) | select($what != "turn" or .c >= $s.started)] | length'
 }
 
 # The lists only grow (to 1000), because a merge or a reset can take commits
@@ -291,6 +298,16 @@ KIL_JQ_MINE='def mine: ([.old, .synced, .reminded, $others] | map(arrays) | add)
 kil_mark_reminded() {
   kil_record_set "$KIL_JQ_MINE"' .reminded = ((.reminded // []) + mine)[-1000:]' \
     --argjson c "$KIL_COMMITS" --argjson others "$KIL_OTHERS"
+}
+
+kil_mark_own() {
+  kil_record_set "$KIL_JQ_MINE"' .own = mine' --argjson c "$KIL_COMMITS" --argjson others "$KIL_OTHERS"
+}
+
+# The branches of the repo where the agent was in this session, oldest first.
+kil_visit() {
+  kil_session_set '.visited = ((.visited // []) as $v | if ($v | index([$b])) then $v else ($v + [$b])[-8:] end)' \
+    --arg b "$KIL_BRANCH"
 }
 
 kil_mark_synced() {
@@ -320,7 +337,7 @@ kil_load_remote() {
 # A pull or a fetch also moves it, but the reflog of git knows the difference.
 kil_was_pushed() {
   local line pattern='@\{([0-9]+)\} update by push'
-  line=$(git -C "$KIL_TOP" log -g -1 --date=unix --format='%gd %gs' "$KIL_REMOTE_REF" -- 2>/dev/null)
+  line=$(git -C "$KIL_TOP" log --no-show-signature -g -1 --date=unix --format='%gd %gs' "$KIL_REMOTE_REF" -- 2>/dev/null)
   [[ "$line" =~ $pattern ]] && [ "${BASH_REMATCH[1]}" -ge "$(kil_get "$KIL_SESSION" .started)" ]
 }
 
@@ -363,7 +380,9 @@ kil_command() { printf '%q' "$KIL_ROOT/bin/keep-it-linear"; }
 kil_describe() {
   local ticket updated
   ticket=$(kil_ticket)
-  updated=$(kil_get "$KIL_RECORD" .lastUpdate)
+  # Bash runs a command that is in an arithmetic text, so only a number goes on.
+  updated=$(kil_get "$KIL_RECORD" '.lastUpdate | numbers | floor')
+  [[ "$updated" =~ ^[0-9]{1,12}$ ]] || updated=""
   jq -rn --argjson c "$KIL_CONFIG" --argjson r "$KIL_RECORD" --arg ticket "$ticket" \
     --arg updated "$([ -n "$updated" ] && kil_ago "$updated" || printf 'none yet')" '
     def row($k; $v): "  " + ($k + "         ")[0:9] + $v;

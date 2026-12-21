@@ -57,13 +57,29 @@ start_time() {
 }
 
 load_all() {
-  kil_lock || exit 0
+  [ -n "${KIL_LOCKED:-}" ] || kil_lock || exit 0
   kil_load_session "$SESSION_ID" "$(start_time)"
   kil_load_commits
   kil_load_record
 }
 
 # -------------------------------------------------------- a Linear tool call
+
+# Loads the branch with this ticket, also when it is not checked out: the agent
+# can update the ticket after it went back to main.
+use_ticket_branch() { # ticket
+  local file
+  kil_lock || exit 0
+  while IFS= read -r file; do
+    KIL_RECORD=$(kil_read "$file")
+    KIL_BRANCH=$(kil_get "$KIL_RECORD" .branch)
+    [ -n "$KIL_BRANCH" ] && [ "$(kil_ticket)" = "$1" ] || continue
+    load_all
+    return 0
+  done < <(ls -t "$KIL_STATE"/branches/*.json)
+  kil_unlock
+  return 1
+}
 
 # Which folder does the write belong to? The one with the ticket of the write.
 # A write with no ticket belongs to the last folder with work that Linear does
@@ -76,6 +92,8 @@ use_ticket_repo() { # ticket or ""
     load_all
     if [ -n "$1" ]; then
       [ "$(kil_ticket)" = "$1" ] && return
+      kil_unlock
+      use_ticket_branch "$1" && return
     else
       [ "$(kil_count behind)" -gt 0 ] && return
     fi
@@ -120,9 +138,52 @@ linear_write() {
 
 # --------------------------------------------------------- a shell command
 
+# Prints the command with no quoted text, no heredoc and no comment, and with
+# each continued line joined. So a word of a message is never read as a part of
+# the command. A quoted word with only simple characters stays.
+plain_command() {
+  printf '%s\n' "$COMMAND" | awk '
+    function quoted(t) {
+      if (t ~ /^\$\([[:space:]]*gh[[:space:]]/) return t
+      return t ~ /^[A-Za-z0-9_.\/:#@=+,%~-]+$/ ? t : "TEXT"
+    }
+    end != "" { line = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", line); if (line == end) end = ""; next }
+    {
+      line = $0
+      if (match(line, /<<-?[[:space:]]*["\047\\]?[A-Za-z_][A-Za-z0-9_]*["\047]?/) && substr(line, RSTART, 3) != "<<<") {
+        end = substr(line, RSTART, RLENGTH)
+        gsub(/[^A-Za-z0-9_]/, "", end)
+        line = substr(line, 1, RSTART - 1) substr(line, RSTART + RLENGTH)
+      }
+      all = all line "\n"
+    }
+    END {
+      n = length(all); out = ""; last = "\n"
+      for (i = 1; i <= n; i++) {
+        c = substr(all, i, 1)
+        if (c == "\\") {
+          i++; c = substr(all, i, 1); c = (c == "\n") ? " " : "_"
+        } else if (c == "#" && last ~ /[[:space:]]/) {
+          while (i < n && substr(all, i + 1, 1) != "\n") i++
+          c = ""
+        } else if (c == "\"" || c == "\047") {
+          q = c; text = ""
+          for (i++; i <= n && (c = substr(all, i, 1)) != q; i++) {
+            if (q == "\"" && c == "\\") { i++; c = c substr(all, i, 1) }
+            text = text c
+          }
+          c = quoted(text)
+        }
+        out = out c
+        if (c != "") last = substr(c, length(c), 1)
+      }
+      printf "%s", out
+    }'
+}
+
 # Prints the last "gh pr" command that changes a pull request.
 pull_request_line() {
-  printf '%s\n' "$COMMAND" |
+  plain_command |
     grep -oE '(^|[;&|(])[[:space:]]*([A-Za-z_]+=[^[:space:]]* )*gh[[:space:]]+((-R|--repo)[[:space:]]+[^[:space:]]+[[:space:]]+)?pr[[:space:]]+(create|ready|merge|close|reopen)([^;&|]*)' |
     tail -n 1
 }
@@ -136,26 +197,27 @@ is_this_repo() {
 }
 
 # For a "gh pr" command that worked, sets PR_ACTION, PR_NUMBER and PR_ARG (the
-# pull request that the command names: a number, a link or a branch).
+# pull request that the command names: a number, a link or a branch), and
+# PR_HEAD for a new one.
 pull_request_event() {
   local rest word i repo=""
   local -a words
-  PR_ACTION="" PR_NUMBER="" PR_ARG=""
+  PR_ACTION="" PR_NUMBER="" PR_ARG="" PR_HEAD=""
   [ -n "$PR_LINE" ] || return 1
   rest=$(printf '%s' "$PR_LINE" | sed -E 's/.*[[:space:]]pr[[:space:]]+(create|ready|merge|close|reopen)/\1/')
   printf '%s' "$rest" | grep -qE '(^|[[:space:]])(--help|-h|--disable-auto|--dry-run)([[:space:]]|$)' && return 1
   response_failed && return 1
 
-  # A quoted text with spaces is never a pull request.
-  read -ra words < <(printf '%s\n' "${PR_LINE#*gh}" |
-    sed -E "s/\"([^\" ]*)\"/\1/g; s/'([^' ]*)'/\1/g; s/\"[^\"]*\"/TEXT/g; s/'[^']*'/TEXT/g")
+  read -ra words <<<"${PR_LINE#*gh}"
   for ((i = 0; i < ${#words[@]}; i++)); do
     word=${words[i]%)}
     case $word in
     -R | --repo) i=$((i + 1)) repo=${words[i]:-} ;;
     --repo=*) repo=${word#*=} ;;
+    -H | --head) i=$((i + 1)) PR_HEAD=${words[i]:-} ;;
+    --head=*) PR_HEAD=${word#*=} ;;
     -b | --body | -F | --body-file | -t | --title | --subject | -A | --author-email | --match-head-commit | -c | --comment | *'>') i=$((i + 1)) ;;
-    -* | *'>'* | "" | pr) ;;
+    -* | *'>'* | '<'* | "" | pr) ;;
     create | ready | merge | close | reopen) [ -n "$PR_ACTION" ] && PR_ARG=${PR_ARG:-$word} || PR_ACTION=$word ;;
     *) PR_ARG=${PR_ARG:-$word} ;;
     esac
@@ -163,6 +225,8 @@ pull_request_event() {
 
   if [ "$PR_ACTION" = create ]; then
     PR_ARG=""
+    PR_HEAD=${PR_HEAD%)}
+    PR_HEAD=${PR_HEAD#*:}
     printf '%s\n' "$RESPONSE" | grep -qi 'already exists' && return 1
     PR_NUMBER=$(printf '%s\n' "$RESPONSE" | grep -oE 'https://[^[:space:]]+/pull/[0-9]+' | tail -n 1 | grep -oE '[0-9]+$')
     [ -n "$PR_NUMBER" ] || return 1
@@ -183,11 +247,24 @@ pull_request_event() {
   [ -z "$repo" ] || is_this_repo "$repo"
 }
 
-# Prints the branch of a pull request, or nothing when it is not known.
-pull_request_branch() {
-  local file
-  if [ "$PR_ACTION" = create ]; then
+# The branch where the command ran: "gh pr merge -d" switches to main, so then
+# it is the branch from before the command.
+command_branch() {
+  if [ -n "$BEFORE" ] && { [ "$KIL_BRANCH" = "$KIL_DEFAULT" ] ||
+    printf '%s' "$PR_LINE" | grep -qE '[[:space:]](-d|--delete-branch)([[:space:]]|$)'; }; then
+    printf '%s' "$BEFORE"
+  else
     printf '%s' "$KIL_BRANCH"
+  fi
+}
+
+# Prints the branch of a pull request, or nothing when it is not known. A "?"
+# before the branch says that it is only possible: the plugin did not see the
+# pull request open, and the branch has no other one.
+pull_request_branch() {
+  local file branch number
+  if [ "$PR_ACTION" = create ]; then
+    printf '%s' "${PR_HEAD:-$KIL_BRANCH}"
     return
   fi
   if [ -n "$PR_NUMBER" ]; then
@@ -196,15 +273,17 @@ pull_request_branch() {
         jq -r .branch "$file" && return
     done
   fi
+  branch=$(command_branch)
   if [ -z "$PR_ARG" ]; then
-    # "gh pr merge -d" switches to main, so use the branch from before it.
-    if [ -n "$BEFORE" ] && { [ "$KIL_BRANCH" = "$KIL_DEFAULT" ] ||
-      printf '%s' "$PR_LINE" | grep -qE '[[:space:]](-d|--delete-branch)([[:space:]]|$)'; }; then
-      printf '%s' "$BEFORE"
-    else
-      printf '%s' "$KIL_BRANCH"
-    fi
-  elif [ -z "$PR_NUMBER" ] && { [ -f "$(kil_record_file "$PR_ARG")" ] ||
+    printf '%s' "$branch"
+  elif [ -n "$PR_NUMBER" ]; then
+    [ "$branch" != "$KIL_DEFAULT" ] || return
+    number=$(kil_read "$(kil_record_file "$branch")" | jq -r '.pr | if . == null then "none" elif .number then "other" else .state end')
+    case $number in
+    open) printf '%s' "$branch" ;;
+    none) printf '?%s' "$branch" ;;
+    esac
+  elif { [ -f "$(kil_record_file "$PR_ARG")" ] ||
     git -C "$KIL_TOP" show-ref --verify --quiet "refs/heads/$PR_ARG"; }; then
     printf '%s' "$PR_ARG"
   fi
@@ -242,7 +321,11 @@ pull_request_text() {
   else
     who="${PR_NUMBER:+ (#$PR_NUMBER)}"
   fi
-  printf 'keep-it-linear: a pull request %s%s. Judge what Linear needs.\n' "$PR_WHAT" "$who"
+  if [ -n "$PR_MAYBE" ]; then
+    printf 'keep-it-linear: a pull request %s (#%s). If it is the pull request%s, judge what Linear needs. If it is other work, ignore the names below.\n' "$PR_WHAT" "$PR_NUMBER" "$who"
+  else
+    printf 'keep-it-linear: a pull request %s%s. Judge what Linear needs.\n' "$PR_WHAT" "$who"
+  fi
   kil_describe
   if [ -n "$TICKET" ]; then
     echo "Read the ticket first, and correct the status only if it is wrong: the GitHub integration can be first."
@@ -265,6 +348,24 @@ mute_command() {
   fi
 }
 
+# The agent left a branch: its commits stay the work of that branch, also when
+# the new branch starts from it.
+leave_branch() {
+  local current=$KIL_BRANCH
+  if [ -n "$BEFORE" ] && [ "$BEFORE" != "$KIL_BRANCH" ] && [ "$BEFORE" != "$KIL_DEFAULT" ] &&
+    git -C "$KIL_TOP" show-ref --verify --quiet "refs/heads/$BEFORE"; then
+    KIL_BRANCH=$BEFORE
+    kil_load_commits
+    kil_load_record
+    kil_mark_own
+    kil_save_record
+    KIL_BRANCH=$current
+    kil_load_commits
+    kil_load_record
+  fi
+  kil_visit
+}
+
 shell_command() {
   local text="" help="" before_sha branch
   COMMAND=$(kil_get "$INPUT" '.tool_input.command | if type == "array" then join(" ") else . end')
@@ -276,6 +377,7 @@ shell_command() {
   BEFORE=$(printf '%s' "$KIL_SESSION" | jq -r --arg top "$KIL_TOP" '.dirs[$top] // empty')
   kil_session_set '.dirs[$top] = $branch' --arg top "$KIL_TOP" --arg branch "$KIL_BRANCH"
   kil_set_active "$SESSION_ID"
+  leave_branch
 
   kil_load_remote
   before_sha=$(kil_get "$KIL_RECORD" .remote)
@@ -285,6 +387,8 @@ shell_command() {
   if [ -n "$PR_ACTION" ]; then
     pull_request_words
     branch=$(pull_request_branch)
+    PR_MAYBE=""
+    case $branch in "?"*) PR_MAYBE=1 branch=${branch#"?"} ;; esac
     if [ -z "$branch" ]; then
       text="keep-it-linear: a pull request $PR_WHAT (${PR_NUMBER:+#}${PR_NUMBER:-$PR_ARG}). It is not known to belong to a branch of this repo. If it has a ticket or a doc in Linear, judge what they need."
     else
@@ -293,10 +397,10 @@ shell_command() {
         [ "$PR_ACTION" = merge ] && [ "$KIL_BRANCH" = "$KIL_DEFAULT" ] && kil_mark_reminded
         kil_save_record
         KIL_BRANCH=$branch
-        KIL_COMMITS='[]'
+        kil_load_commits
         kil_load_record
       fi
-      save_pull_request
+      [ -n "$PR_MAYBE" ] || save_pull_request
       text=$(pull_request_text)
       help=1
       kil_set_asked
