@@ -1,0 +1,195 @@
+#!/bin/bash
+# keep-it-linear: the command that the agent uses. It changes local files only.
+set -uo pipefail
+
+SELF=${BASH_SOURCE[0]}
+while [ -L "$SELF" ]; do
+  target=$(readlink "$SELF")
+  case $target in /*) SELF=$target ;; *) SELF=$(dirname "$SELF")/$target ;; esac
+done
+# shellcheck source=../lib/common.sh
+. "$(cd "$(dirname "$SELF")" && pwd)/../lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+keep-it-linear: reminders that keep Linear up to date
+
+  config show                     print the config of this repo
+  config set [--committed]        read a config (JSON) on stdin and save it
+  link [--ticket ID] [--ticket-url URL] [--project NAME] [--project-url URL]
+       [--doc NAME] [--doc-url URL]
+                                  link the current branch
+  link --none                     this branch needs no ticket and no reminders
+  link --clear                    remove the link of the current branch
+  status                          print the link and what Linear does not have
+  mute --session ID [--off]       stop (or start) the reminders of one session
+EOF
+}
+
+die() {
+  printf 'keep-it-linear: %s\n' "$1" >&2
+  exit 1
+}
+
+die_read_only() { die "cannot write in $KIL_STATE. In a sandbox, run this command again with approval to write there"; }
+need_repo() { kil_repo "$PWD" || die "this folder is not on a branch of a git repo"; }
+need_config() { kil_config || die "this repo has no valid config. Use the setup skill of keep-it-linear"; }
+
+# A branch link needs a session for the start time. The command has none, so
+# only commits that exist now count as old.
+load_branch() {
+  KIL_SESSION=$(jq -cn --argjson t "$(date +%s)" '{started: $t}')
+  kil_load_commits
+  kil_load_record
+}
+
+config_set() {
+  local input config file bad
+  need_repo
+  input=$(cat)
+  config=$(printf '%s' "$input" | kil_clean_config) ||
+    die 'bad config. It needs {"teams": ["KEY"], "default": {"project": "", "doc": ""}, "projects": [{"name": "", "url": "", "docs": [{"name": "", "url": ""}]}]}'
+  bad=$(printf '%s' "$config" | jq -r '
+    . as $c | .default
+    | (if .project != "" and ([$c.projects[].name] | index([$c.default.project]) | not) then "the default project is not in projects" else empty end),
+      (if .doc != "" and ([$c.projects[].docs[].name] | index([$c.default.doc]) | not) then "the default doc is not in docs" else empty end)')
+  [ -z "$bad" ] || die "$bad"
+  if [ "${1:-}" = --committed ]; then
+    file="$KIL_TOP/$KIL_COMMITTED_CONFIG"
+    echo "Warning: git can commit this file. Each reader of the repo then sees the names and links of the projects and docs." >&2
+    [ -f "$KIL_STATE/config.json" ] &&
+      echo "Note: this repo also has a private config, and the private config wins." >&2
+  else
+    file="$KIL_STATE/config.json"
+    mkdir -p "$KIL_STATE" || die_read_only
+    [ -w "$KIL_STATE" ] || die_read_only
+  fi
+  printf '%s' "$config" | jq . | kil_write "$file" || die "cannot write $file"
+  echo "Saved: $file"
+  printf '%s' "$config" | jq .
+}
+
+link() {
+  local none="" clear="" key
+  local -a args
+  args=()
+  need_repo
+  need_config
+  [ $# -gt 0 ] || die "link needs an option. Run: keep-it-linear help"
+  while [ $# -gt 0 ]; do
+    case $1 in
+    --none) none=1 ;;
+    --clear) clear=1 ;;
+    --ticket | --ticket-url | --project | --project-url | --doc | --doc-url)
+      [ $# -ge 2 ] || die "$1 needs a value"
+      case $1 in
+      --ticket)
+        [[ "$2" =~ ^[A-Za-z][A-Za-z0-9]*-[0-9]+$ ]] || die "a ticket ID looks like ENG-12"
+        set -- "$1" "$(printf '%s' "$2" | tr '[:lower:]' '[:upper:]')" "${@:3}"
+        ;;
+      *-url) [[ "$2" =~ $KIL_LINK_PATTERN ]] || die "$1 needs a https://linear.app/ link" ;;
+      esac
+      key=${1#--}
+      [ "$key" = "${key%-url}" ] || key="${key%-url}Url"
+      args+=("$key" "$2")
+      shift
+      ;;
+    *) die "unknown option: $1" ;;
+    esac
+    shift
+  done
+  kil_lock || die_read_only
+  load_branch
+  if [ -n "$clear" ]; then
+    kil_record_set 'del(.ticket, .ticketUrl, .project, .projectUrl, .doc, .docUrl, .none)'
+  elif [ -n "$none" ]; then
+    kil_record_set '.none = true | .asked = (now | floor)'
+  else
+    # A new name makes the old link of that part wrong, so remove it first. A
+    # new project makes the old doc wrong, and a doc brings its own project.
+    kil_record_set "$KIL_JQ_NAME"'
+      ([$ARGS.positional | range(0; length; 2) as $i | .[$i] as $k
+        | {key: $k, value: (.[$i + 1] | if $k == "project" or $k == "doc" then name else .[0:300] end)}] | from_entries) as $given
+      | (.project // $c.default.project) as $before
+      | [$c.projects[] | select(any(.docs[]; .name == $given.doc)) | .name] as $homes
+      | ($given + if $given.doc and ($given.project | not) and ($homes | length) > 0 and ($homes | index([$before]) | not)
+          then {project: $homes[0]} else {} end) as $new
+      | .doc as $doc
+      | (if $new.project and ($new.doc | not) and $before != "" and $new.project != $before
+          and (any($c.projects[] | select(.name == $new.project) | .docs[]; .name == $doc) | not)
+        then del(.doc, .docUrl) else . end)
+      | reduce ("ticket", "project", "doc") as $k (.; if $new[$k] and $new[$k] != .[$k] then del(.[$k + "Url"]) else . end)
+      | del(.none) + $new + {asked: (now | floor)}' --argjson c "$KIL_CONFIG" --args "${args[@]}" ||
+      die "cannot save the link"
+  fi
+  kil_save_record || die_read_only
+  status_text
+}
+
+status_text() {
+  local behind pr
+  printf 'branch "%s"\n' "$KIL_BRANCH"
+  if [ "$(kil_get "$KIL_RECORD" .none)" = true ]; then
+    echo "  needs no ticket: no reminders"
+    return
+  fi
+  kil_describe
+  [ -n "$(kil_ticket)" ] || echo "  ticket   none"
+  behind=$(kil_count behind)
+  [ "${behind:-0}" -eq 0 ] || printf '  work     %s that Linear does not have\n' "$(kil_plural "$behind" commit)"
+  pr=$(kil_get "$KIL_RECORD" '.pr | select(.state) | "\(if .number then "#\(.number) " else "" end)\(.state)"')
+  [ -z "$pr" ] || printf '  pull request  %s, when last seen\n' "$pr"
+}
+
+mute() {
+  local session="" value=true
+  while [ $# -gt 0 ]; do
+    case $1 in
+    --session)
+      session=${2:-}
+      [ $# -ge 2 ] && shift
+      ;;
+    --off) value=false ;;
+    *) die "unknown option: $1" ;;
+    esac
+    shift
+  done
+  [ -n "$session" ] || die "mute needs --session ID. Each reminder shows the ID"
+  need_repo
+  need_config
+  # In a sandbox this cannot write. That is fine: the PostToolUse hook runs
+  # outside the sandbox, sees this command and saves the same change.
+  if kil_lock; then
+    kil_load_session "$session" "$(date +%s)"
+    kil_session_set '.muted = $m' --argjson m "$value"
+    kil_save_session
+  fi
+  if [ "$value" = true ]; then echo "No more reminders in this session."; else echo "The reminders are on again."; fi
+}
+
+command -v jq >/dev/null || die "jq is not installed"
+
+case ${1:-help} in
+config)
+  case ${2:-show} in
+  show)
+    need_repo
+    need_config
+    echo "$KIL_CONFIG_FILE"
+    printf '%s' "$KIL_CONFIG" | jq .
+    ;;
+  set) config_set "${3:-}" ;;
+  *) die "unknown command: config $2" ;;
+  esac
+  ;;
+link) shift && link "$@" ;;
+status)
+  need_repo
+  need_config
+  load_branch
+  status_text
+  ;;
+mute) shift && mute "$@" ;;
+help | --help | -h) usage ;;
+*) die "unknown command: $1. Run: keep-it-linear help" ;;
+esac
