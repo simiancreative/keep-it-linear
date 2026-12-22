@@ -1,6 +1,6 @@
 # The concept
 
-The examples use a made-up team "ENG" and a made-up feature, because this file can become public. Lines with `▸` are text that a hook gives to the agent. The user sees the agent's answer.
+The examples use a made-up team "ENG" and a made-up feature, because this file can become public. Lines with `▸` are text that a hook gives to the agent. Each reminder also ends with a line that says what to do with no Linear tools. The user sees the agent's answer.
 
 ## The walkthrough
 
@@ -64,6 +64,9 @@ Claude  I found ENG-12 "Burst limit" in API platform. It matches this work, so
 Claude  $ gh pr create --draft --title "ENG-12: burst limit for each key"
 
 ▸ keep-it-linear: a pull request opened for ENG-12. Judge what Linear needs.
+▸   project  API platform (default)    https://linear.app/…
+▸   doc      Rate limits    https://linear.app/…
+▸   ticket   ENG-12    last Linear update: 2 days ago
 ▸ Read the ticket first, and correct the status only if it is wrong: the
 ▸ GitHub integration can be first.
 
@@ -79,8 +82,10 @@ A push, a merge and a close give the same kind of reminder. It also asks if the 
 Claude  The burst limit works, and the tests pass. Committed.
 
 ▸ keep-it-linear: Linear does not have this work yet.
-▸   ticket  ENG-12      doc  Rate limits
-▸   work    2 commits since the last update
+▸   project  API platform (default)    https://linear.app/…
+▸   doc      Rate limits    https://linear.app/…
+▸   ticket   ENG-12    last Linear update: 2 days ago
+▸   work     2 commits since the last update
 ▸ Judge what is needed: a status, a comment, a doc or project update, a new
 ▸ ticket. If nothing is needed, say why in one line. This reminder comes once.
 
@@ -109,7 +114,7 @@ Claude  Linear is not connected, so I cannot update ENG-12. I continue with the
         code. The next session will show what Linear does not have.
 ```
 
-The agent says this once. The session gets no more reminders.
+The agent says this once and runs the mute command from the last line of the reminder. The session gets no more reminders.
 
 ### 8. The same in Codex
 
@@ -128,6 +133,11 @@ $ codex
 - Spec Studio: the plugin does not use it.
 
 ## Decisions
+
+### How much does each reminder show? (asked after the build)
+- Options: keep the build: rows for the project, the doc and the ticket with their links in each reminder, and a last line with the mute command; fix the build to the shorter form of the first concept.
+- Recommended: keep the build, because the rows give the agent the links it needs, and the last line is how the agent stops the reminders when Linear is not connected.
+- Answer: Keep the build.
 
 ### What does the plugin do when Linear is not connected?
 - Options: say it once and continue; ask the user to connect before the work.
