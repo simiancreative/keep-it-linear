@@ -61,7 +61,7 @@ text=$(
     echo "If this work needs a ticket, search Linear first, then propose one or ask. For a question, research or a small fix, do nothing and do not mention this."
     kil_link_help
   fi
-  echo "Update Linear when you finish something notable or when a decision is made. Use the keep-it-linear update skill for each change."
+  echo "Update Linear when you finish something notable or when a decision is made. When a project becomes blocked, post a project update. Use the keep-it-linear update skill for each change."
   echo "In commits, branch names and pull requests, describe the change in your own words. From Linear, use only the ticket ID there: no title, no quote and no link."
   kil_footer "$SESSION_ID"
 )

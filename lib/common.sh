@@ -167,6 +167,35 @@ kil_set_muted() {
   mkdir -p "${file%/*}" && echo "$2" >"$file"
 }
 
+# The project updates that the agent wrote in this session, one on a line: the
+# time and the project, or "?" when the project is not known. The file is for
+# the session and not for a repo, as the update and the release can belong to
+# different folders.
+kil_updates_file() { printf '%s.updates' "$(kil_pointer_file "$1")"; }
+
+kil_add_update() { # session id, project or ""
+  local file line
+  file=$(kil_updates_file "$1")
+  line=$(printf '%s\t%s' "$(date +%s)" "$(printf '%s' "${2:-?}" | tr '[:cntrl:]' ' ' | cut -c1-120)")
+  mkdir -p "${file%/*}" && { cat "$file" 2>/dev/null; printf '%s\n' "$line"; } | tail -n 20 | kil_write "$file"
+}
+
+# The project of each ticket that Linear showed in this session, one on a line.
+kil_projects_file() { printf '%s.projects' "$(kil_pointer_file "$1")"; }
+
+kil_ticket_project() { # session id, ticket
+  awk -F '\t' -v t="$2" 't != "" && $1 == t { p = $2 } END { print p }' "$(kil_projects_file "$1")" 2>/dev/null
+}
+
+# Was there a project update in the last hour? With a known project, only an
+# update of that project counts, or one whose project is not known.
+kil_updated() { # session id, project or ""
+  p=$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]') awk -F '\t' -v min="$(($(date +%s) - 3600))" '
+    BEGIN { p = ENVIRON["p"] }
+    $1 >= min && (p == "" || $2 == "?" || tolower($2) == p) { found = 1 }
+    END { exit !found }' "$(kil_updates_file "$1")" 2>/dev/null
+}
+
 # When did the session start? The transcript knows. Used when the plugin sees
 # a repo for the first time in the middle of a session.
 kil_transcript_start() {

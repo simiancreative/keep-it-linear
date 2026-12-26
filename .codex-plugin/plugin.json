@@ -1,6 +1,6 @@
 {
   "name": "keep-it-linear",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Reminds your coding agent to keep Linear up to date, at the right moment, and says how. No API key and no server.",
   "hooks": "./hooks/codex.json",
   "skills": "./skills/"
