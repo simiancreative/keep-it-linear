@@ -28,15 +28,19 @@ Claude  I updated Linear:
 |---|---|
 | A session starts | The project, the doc and the ticket of this branch, and what Linear does not have yet |
 | A push, a new branch, or a pull request that opens, becomes ready, merges or closes | One reminder to judge what Linear needs |
+| A release: `gh release create`, a draft that you publish, a push of a version tag, or a production deploy with `gh workflow run` | One reminder to find the tickets in the release, and to update them, their docs and their projects |
+| A ticket gets a "Blocked" status | One reminder to post a project update if the block holds up the project |
 | A turn ends with new commits | One reminder, once for each piece of work |
+
+A merge and a release also ask plainly for a project update. They do not ask again in the hour after the agent wrote one.
 
 A question, research, a rebase, or a turn that already updated Linear gives no reminder. A repo that you did not set up gives no reminder at all.
 
-The agent changes statuses, comments and existing docs, and tells you. It asks before it makes a ticket, a doc or a project.
+The agent changes statuses, comments, existing docs and project updates, and tells you. It asks before it makes a ticket, a doc or a project.
 
 ## Install
 
-You need `git`, `jq`, and Linear connected to your agent ([the Linear MCP server](https://linear.app/docs/mcp)). Pull request reminders need the GitHub CLI, `gh`.
+You need `git`, `jq`, and Linear connected to your agent ([the Linear MCP server](https://linear.app/docs/mcp)). The reminders for pull requests and releases need the GitHub CLI, `gh`. A push of a version tag needs only `git`.
 
 **Claude Code**
 
@@ -80,6 +84,8 @@ A branch name with a ticket ID, such as `eng-12-rate-limit`, gives the ticket wi
 ## Limits
 
 - A hook cannot see a merge on github.com. The next session on that branch tells the agent to check the open pull request.
+- A hook cannot see a release that a person publishes on github.com, a merge that deploys by itself, or a deploy with another tool.
+- When a workflow named for a release or a deploy does not say where it deploys, the reminder asks the agent to judge. In the hour after a release, a workflow gives no second reminder.
 - A hook cannot see a decision in the conversation. The start reminder and the skill tell the agent to record it.
 - The plugin finds Linear by the name of the connection. The name must have "linear" in it.
 

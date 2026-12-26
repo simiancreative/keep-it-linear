@@ -763,6 +763,12 @@ t_blocked_ticket() { # R4.S3
   linear mcp__linear__save_issue '{"id":"ENG-12","state":"Todo"}'; linear mcp__linear__save_issue '{"id":"ENG-12","state":"Blocked"}'; silent
   repo bare; linear mcp__linear__save_issue '{"id":"ENG-12","state":"Blocked"}'; silent
 }
+t_skill_has_the_steps() { # R6.S1 R6.S2
+  local heading
+  for heading in "## The project update" "## After a release"; do
+    grep -qxF "$heading" "$ROOT/skills/update/SKILL.md" || fail "no \"$heading\" in the update skill"
+  done
+}
 t_harness_files() { # R9.S1
   local a b
   a=$(jq -S '[.hooks | to_entries[] | {e: .key, h: [.value[].hooks[].command]}]' "$ROOT/hooks/claude.json")

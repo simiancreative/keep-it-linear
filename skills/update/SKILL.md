@@ -1,6 +1,6 @@
 ---
 name: update
-description: How to keep Linear up to date with the work on a branch - choose the status of the ticket, write a short comment, correct the feature doc without a rewrite, link the branch, and decide if a new ticket or doc is needed. Use when a keep-it-linear reminder comes, when the user says "update Linear", "update the ticket", "update the feature doc" or "link this branch to ENG-12", when something notable is finished, or when a decision changes a feature.
+description: How to keep Linear up to date with the work on a branch - choose the status of the ticket, write a short comment, correct the feature doc without a rewrite, link the branch, write a project update, update Linear after a release, and decide if a new ticket or doc is needed. Use when a keep-it-linear reminder comes, when the user says "update Linear", "update the ticket", "update the feature doc", "post a project update" or "link this branch to ENG-12", when a release or a production deploy goes out, when a project becomes blocked, when something notable is finished, or when a decision changes a feature.
 ---
 
 # Update Linear
@@ -24,6 +24,7 @@ Always read before you write. The user, a teammate or the GitHub integration can
 - You finished something notable: a behavior works, a bug is gone, a part is ready.
 - A decision was made that changes the feature, also when there is no commit. No hook can see a decision, so this one is yours.
 - You pushed, or a pull request opened, merged or closed.
+- A release or a production deploy went out.
 - The work is blocked, or the user dropped it.
 
 Not for a question, research, a format change, or a step that means nothing to a reader of Linear.
@@ -47,6 +48,37 @@ Not for a question, research, a format change, or a step that means nothing to a
 ## The comment
 
 Write one only when it tells a reader something that the status and the pull request do not: what works now, what is left, a decision and its reason. Two or three short sentences. Do not list files or commits.
+
+## The project update
+
+A project update is a post on the project. It tells a person who follows the project, and not each ticket, how the project is now.
+
+**Write one:** work of the project merged or shipped, or the project became blocked or is free again.
+**Write none:** a chore, a small fix that nobody who follows the project will notice, a branch that needs no ticket, or a merge that is only one step of a part that is not ready.
+
+1. Find the project of the ticket. A project update belongs to that project, not to the default project of the repo.
+2. Read the last project update. If it already says this, write nothing. If you wrote it a short time ago and one fact is missing, correct that one and do not post a second one.
+3. Write three to five short sentences for a reader who does not know the code:
+   - what changed: what a person can do now, and if it shipped or only merged
+   - what is next
+   - what blocks, and who or what can remove the block. Leave this out if nothing blocks.
+4. Set the health from the facts: on track; at risk, when a block or a delay can move the date; off track, when the plan does not hold any more. If you do not know, keep the health of the last update.
+
+One blocked ticket does not always block the project. If other work of the project continues, a comment on the ticket is enough.
+
+## After a release
+
+A release holds the work of many branches, and often of more than one project. The branch that is checked out says nothing about it.
+
+1. List the work. Read the release notes (`gh release view <tag>`). Find the release before it (`gh release list`), get the tags (`git fetch --tags`), and read the full commit messages between the two (`git log <old tag>..<new tag>`). For a deploy with no tag, use the commits since the last deploy.
+2. Find the ticket of each change: an ID in the title, the message or the branch name of its pull request. If a notable change has no ID, search Linear for it. A chore needs no ticket.
+3. Group the tickets by project. Linear says which project a ticket belongs to.
+4. For each ticket, read it, then correct the status if it is wrong. Released work is usually done. If a part is not in this release, keep the ticket open and say in a comment what is left.
+5. For each doc of these projects that the release made wrong, change that part.
+6. Write one project update for each project with notable work in the release. Name the version. Skip a project that has only chores.
+7. Tell the user in a few lines: the tickets, the docs and the projects that you changed.
+
+If the deploy still runs or waits for an approval, say "released" only when it is out. A deploy that failed is not a release.
 
 ## The feature doc
 
