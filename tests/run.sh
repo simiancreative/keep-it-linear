@@ -814,6 +814,9 @@ silent|deploy.yml -f environment=dev -f confirm=PROD
 silent|deploy.yml -f target=staging
 silent|deploy.yml -f environment=pre-prod
 silent|"Run the tests"
+silent|deploy-pre-prod.yml
+silent|deploy-preprod.yml
+silent|deploy-non-production.yml
 EOF
 }
 t_release_and_merge_from_another_folder() {
@@ -833,6 +836,24 @@ t_new_ticket_beside_the_branch() { # R5.S2 of the first spec
   linear mcp__linear__create_issue '{"title":"a follow-up"}'; stop; has "ENG-12"
   linear mcp__linear__create_issue '{"title":"a","state":"Blocked"}'; has "a ticket is blocked"
   linear mcp__linear__create_issue '{"title":"b","state":"Blocked"}'; has "a ticket is blocked"
+}
+t_update_of_another_project() { # R4.S1 of the first spec
+  repo; git switch -qc eng-12-x; start; commit a
+  linear mcp__linear__save_status_update '{"project":"Website"}' "$UPDATED"; stop; has "ENG-12"
+  repo; git switch -qc eng-12-x; start; commit a
+  linear mcp__linear__save_status_update '{"project":"API platform"}' "$UPDATED"; stop; silent
+  # With only an ID, it is for the branch, but not just after a release.
+  local id='{"projectId":"9b2f0c1e-0000-4000-8000-000000000002"}'
+  repo; git switch -qc eng-12-x; start; commit a; linear mcp__x_Linear__CreateProjectUpdate "$id" "$UPDATED"; stop; silent
+  repo; git switch -qc eng-12-x; start; commit a; bash_tool "gh release create v1.4.0" "$REL"
+  linear mcp__x_Linear__CreateProjectUpdate "$id" "$UPDATED"; stop; has "ENG-12"
+}
+t_long_linear_answer() {
+  repo; git switch -qc eng-12-x; start; commit a
+  # A command cannot have this text as an argument.
+  jq -n '{id: "ENG-12", project: "Website", description: ("x" * 2000000)} | tojson' >"$BASE/answer$N"
+  RAW=$(jq -c --arg s "$S" --arg c "$PWD" '{session_id:$s,cwd:$c,tool_name:"mcp__linear__get_issue",tool_input:{id:"ENG-12"},tool_response:.}' "$BASE/answer$N" | "$ROOT/hooks/post-tool.sh")
+  grep -q "^ENG-12.Website$" "$CLAUDE_PLUGIN_DATA/active/$S.projects" || fail "the project of the ticket is not known"
 }
 # shellcheck disable=SC1112  # the config changes a single quote to this one
 t_project_of_the_ticket() { # R5.S1 R5.S4

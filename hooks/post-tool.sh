@@ -117,10 +117,19 @@ use_ticket_repo() { # ticket or ""
   load_all
 }
 
+# The input of the hook, then the answer of the tool as a JSON string. An answer
+# has private text and can be long, so it is never an argument of a command:
+# each user of the computer can read those.
+input_and_response() {
+  printf '%s\n' "$INPUT"
+  printf '%s' "$RESPONSE" | jq -Rs .
+}
+
 # The project of a project update: a name of the config, another text from the
 # write, or nothing when the write has only an ID that nobody can read.
 update_project() {
-  printf '%s' "$INPUT" | jq -r --argjson c "$KIL_CONFIG" --arg response "$RESPONSE" "$KIL_JQ_NAME"'
+  input_and_response | jq -rs --argjson c "$KIL_CONFIG" "$KIL_JQ_NAME"'
+    .[1] as $response | .[0] |
     def texts: strings, (objects | .name, .id | strings);
     # The part of a project link that names the project: "billing-1a2b3c4d5e6f".
     def slug: split("/project/") | last | split("/")[0];
@@ -138,8 +147,8 @@ update_project() {
 learn_projects() {
   local file lines
   [ -n "$(kil_folders "$SESSION_ID")" ] || return
-  lines=$(jq -rn --arg response "$RESPONSE" "$KIL_JQ_NAME"'
-    $response | fromjson? | .. | objects
+  lines=$(printf '%s' "$RESPONSE" | jq -rRs "$KIL_JQ_NAME"'
+    fromjson? | .. | objects
     | ([.identifier, .id | strings | select(test("^[A-Za-z][A-Za-z0-9]*-[0-9]+$"))][0] // empty) as $ticket
     | (.project | strings, (objects | .name | strings)) as $p
     | select($p != "" and ($p | test("^[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}$") | not))
@@ -172,7 +181,8 @@ blocked_ticket() { # ticket or ""
   local status key project
   BLOCKED=""
   # With only the ID of a status, the answer of Linear can have its name.
-  status=$(printf '%s' "$INPUT" | jq -r --arg response "$RESPONSE" '
+  status=$(input_and_response | jq -rs '
+    .[1] as $response | .[0] |
     def names: strings, (objects | .name | strings);
     [.tool_input | .. | objects | .state, .status, .stateName, .statusName | names] as $names
     | if any($names[]; test("^[0-9a-fA-F-]{36}$") | not) then $names
@@ -208,6 +218,20 @@ branch_project() {
 }
 
 is_other_work() {
+  local branch
+  # An update of another project, for example after a release.
+  if [ -n "$project" ]; then
+    branch=$(branch_project)
+    [ -n "$branch$(kil_ticket)" ] &&
+      [ "$(printf '%s' "$project" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$branch" | tr '[:upper:]' '[:lower:]')" ] && return 0
+  fi
+  # An update whose project is only an ID: just after a release, it is probably
+  # for the release.
+  case $action in *projectupdate | *statusupdate)
+    [ -z "$project" ] && [ -n "$(kil_ticket)" ] &&
+      printf '%s' "$KIL_SESSION" | jq -e '(.releasedAt | numbers) > now - 3600' >/dev/null && return 0
+    ;;
+  esac
   [ -n "$(kil_ticket)" ] || return 1
   [ -n "$ticket" ] && [ "$ticket" != "$(kil_ticket)" ] && return 0
   case $action in
@@ -218,7 +242,7 @@ is_other_work() {
 }
 
 linear_write() {
-  local action id="" ticket BLOCKED=""
+  local action id="" ticket project="" BLOCKED=""
   action=$(printf '%s' "${TOOL##*__}" | tr '[:upper:]' '[:lower:]' | tr -d '_-')
   action=${action#linear}
   RESPONSE=$(response_text)
@@ -235,7 +259,8 @@ linear_write() {
   case $action in
   *projectupdate | *statusupdate)
     if [ "$(kil_get "$INPUT" '.tool_input.type | strings')" != initiative ]; then
-      kil_add_update "$SESSION_ID" "$(update_project)"
+      project=$(update_project)
+      kil_add_update "$SESSION_ID" "$project"
       kil_session_set '.kept = [.kept[]? | select(.kind != "blocked")]'
     fi
     ;;
@@ -515,7 +540,8 @@ workflow_kind() { # workflow name, then its inputs as key=value
   test:* | *:test) return ;;
   esac
   case $words in
-  *" dev "* | *" development "* | *" staging "* | *" preview "* | *" test "* | *" draft "* | *" drafter "*) ;;
+  *" pre prod"* | *" preprod"* | *" non prod"* | *" nonprod"* | *" qa "* | *" uat "* | *" sandbox "* | *" demo "*) ;;
+  *" dev "* | *" development "* | *" staging "* | *" preview "* | *" stage "* | *" test "* | *" testing "* | *" draft "* | *" drafter "*) ;;
   *" prod "* | *" production "*) if [ -n "$env" ]; then echo maybe; else echo deploy; fi ;;
   *" release "* | *" deploy "* | *" publish "*) echo maybe ;;
   esac
