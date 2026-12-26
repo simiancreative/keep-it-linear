@@ -153,6 +153,7 @@ t_many_docs() { # R1.S3
   has "API platform (default)"; has "Rate limits · API keys · Webhooks"
 }
 t_start_linked() { # R2.S1 R4.S7 R8.S1
+  repo; start; has "When a project becomes blocked, post a project update."
   repo; git switch -qc topic
   "$KIL" link --ticket eng-12 --ticket-url https://linear.app/x/issue/ENG-12 --doc "Rate limits" >/dev/null
   for source in startup resume compact; do
@@ -708,6 +709,59 @@ t_release_edge_cases() {
   stop; silent
   repo; start; bash_tool "gh release create v1.4.0" "$REL" '{"agent_id":"a1"}'; silent; stop; has "the release v1.4.0."; stop; silent
   repo; start; bash_tool "$KIL mute --session $S"; bash_tool "gh release create v1.4.0" "$REL"; silent
+}
+UPDATED='{"content":[{"type":"text","text":"{\"id\":\"9b2f0c1e-0000-4000-8000-000000000001\"}"}]}'
+merge_eng_12() { # sets up a repo with a pull request, and does the write in "$@"
+  repo; git switch -qc eng-12-x; start; commit a; bash_tool "gh pr create" "$PR"
+  [ $# -eq 0 ] || linear "$@"
+  bash_tool "gh pr merge 7 --squash"; has "merged for ENG-12"; has "describes what shipped"
+}
+ASK="Post a project update: what changed and what is next. Skip it for a chore."
+t_merge_asks_for_a_project_update() { # R4.S1 R4.S5 R4.S6 R4.S7
+  merge_eng_12; has "$ASK"
+  repo; git switch -qc eng-12-x; start; commit a; git push -q -u origin eng-12-x 2>/dev/null
+  bash_tool "git push"; has "a doc or project update"; hasnt "Post a project"
+  commit b; stop; has "a doc or project update"; hasnt "Post a project"
+  bash_tool "gh pr create" "$PR"; hasnt "Post a project"
+  bash_tool "gh pr close 7"; hasnt "Post a project"
+  repo; git switch -qc topic; start; commit a; bash_tool "gh pr create" "$PR"; bash_tool "gh pr merge"; has "merged"; hasnt "Post a project"
+  repo; git switch -qc topic; start; "$KIL" link --none >/dev/null; commit a; bash_tool "gh pr merge"; silent
+}
+t_project_update_just_made() { # R5.S1 R5.S3 R5.S4
+  merge_eng_12 mcp__linear__save_status_update '{"type":"project","project":"API platform"}' "$UPDATED"; hasnt "Post a project"
+  merge_eng_12 mcp__claude_ai_Linear__CreateProjectUpdate '{"projectId":"9b2f0c1e-0000-4000-8000-000000000002","body":"x"}' "$UPDATED"; hasnt "Post a project"
+  # An old update, a failed one, one of another project, one of an initiative.
+  local file="$CLAUDE_PLUGIN_DATA/active/$S.updates"
+  printf '%s\tAPI platform\n' "$(($(date +%s) - 3700))" >"$file"
+  bash_tool "gh pr merge 7 --squash"; has "$ASK"
+  merge_eng_12 mcp__linear__save_status_update '{"project":"API platform"}' '"Error: no access"'; has "$ASK"
+  merge_eng_12 mcp__linear__save_status_update '{"project":"Website"}' "$UPDATED"; has "$ASK"
+  merge_eng_12 mcp__linear__save_status_update '{"type":"initiative","initiative":"2027"}' "$UPDATED"; has "$ASK"
+  merge_eng_12 mcp__linear__save_comment '{"issueId":"ENG-12"}'; has "$ASK"
+}
+t_release_after_a_project_update() { # R4.S2 R5.S2
+  repo; start; linear mcp__linear__save_status_update '{"project":"Website"}' "$UPDATED"
+  bash_tool "gh release create v1.4.0" "$REL"; has "A project update was just made. Post one only for a project in this release that has none."
+  hasnt "each project with notable work"
+}
+t_blocked_ticket() { # R4.S3
+  local text="is blocked. If this holds up its project, post a project update: what blocks, and what is needed."
+  repo; git switch -qc eng-12-x; start; commit a
+  linear mcp__linear__save_issue '{"id":"ENG-12","state":"Blocked"}'; has "ENG-12 $text"; has "mute --session $S"
+  stop; silent
+  linear mcp__linear__save_issue '{"id":"ENG-12","state":"Blocked","priority":1}'; silent
+  linear mcp__linear__save_issue '{"id":"ENG-12","state":"In Progress"}'; silent
+  linear mcp__linear__save_issue '{"id":"ENG-12","state":"Blocked by vendor"}'; has "ENG-12 $text"
+  linear mcp__linear__save_issue '{"id":"ENG-99","state":"Blocked"}'; has "ENG-99 $text"
+  local uuid=9b2f0c1e-0000-4000-8000-000000000003
+  linear mcp__x_Linear__UpdateIssue "{\"issue\":{\"id\":\"$uuid\"},\"state\":{\"name\":\"Blocked\"}}"; has "a ticket $text"
+  linear mcp__linear__update_issue "{\"id\":\"ENG-13\",\"stateId\":\"$uuid\"}" '"{\"id\":\"ENG-13\",\"state\":{\"name\":\"Blocked\"}}"'; has "ENG-13 $text"
+  linear mcp__linear__save_issue '{"id":"ENG-14","title":"Blocked users"}'; silent
+  linear mcp__linear__save_issue '{"id":"ENG-14","state":"Unblocked"}'; silent
+  linear mcp__linear__save_issue '{"id":"ENG-14","state":"Blocked"}' '"Error: no access"'; silent
+  linear mcp__linear__save_status_update '{"project":"API platform"}' "$UPDATED"
+  linear mcp__linear__save_issue '{"id":"ENG-12","state":"Todo"}'; linear mcp__linear__save_issue '{"id":"ENG-12","state":"Blocked"}'; silent
+  repo bare; linear mcp__linear__save_issue '{"id":"ENG-12","state":"Blocked"}'; silent
 }
 t_harness_files() { # R9.S1
   local a b

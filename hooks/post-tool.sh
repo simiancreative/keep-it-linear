@@ -117,8 +117,71 @@ use_ticket_repo() { # ticket or ""
   load_all
 }
 
+# The project of a project update: a name of the config, another text from the
+# write, or nothing when the write has only an ID that nobody can read.
+update_project() {
+  printf '%s' "$INPUT" | jq -r --argjson c "$KIL_CONFIG" --arg response "$RESPONSE" '
+    def texts: strings, (objects | .name, .id | strings);
+    ([.tool_input | .project, .projectName, .projectId, .project_id | texts | select(. != "")]
+      + [$response | fromjson? | .. | objects | .project? | texts]) as $given
+    | [$given[] as $g | $c.projects[]
+        | select((.name | ascii_downcase) == ($g | ascii_downcase)
+          or (($g | length) > 7 and (.url | ascii_downcase | contains($g | ascii_downcase)))) | .name][0]
+      // [$given[] | select(test("^[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}$") | not)][0] // ""'
+}
+
+# Gives a text about a Linear write. A subagent does not get it, so the end of
+# the turn gives it. Needs the session, and saves it.
+linear_text() {
+  local text="$1
+Use the keep-it-linear update skill for each change."
+  [ -z "$AGENT" ] || kil_session_set '.pending = (if .pending then .pending + "\n\n" else "" end) + $t' --arg t "$text"
+  kil_save_session
+  [ -n "$AGENT" ] || kil_muted "$SESSION_ID" || kil_emit_context PostToolUse "$text
+$(kil_footer "$SESSION_ID")"
+}
+
+# Sets BLOCKED to a text when this write gave a ticket a "blocked" status. Once
+# for each ticket, until the ticket gets another status.
+blocked_ticket() { # ticket or ""
+  local status key project=""
+  BLOCKED=""
+  # With only the ID of a status, the answer of Linear can have its name.
+  status=$(printf '%s' "$INPUT" | jq -r --arg response "$RESPONSE" '
+    def names: strings, (objects | .name | strings);
+    [.tool_input | .. | objects | .state, .status, .stateName, .statusName | names] as $names
+    | if any($names[]; test("^[0-9a-fA-F-]{36}$") | not) then $names
+      elif any(.tool_input | .. | objects; .stateId or .statusId or .state or .status)
+      then [$response | fromjson? | .. | objects | .state, .status | names] else [] end | .[]')
+  [ -n "$status" ] || return
+  key=${1:-$(kil_get "$INPUT" '.tool_input | (.id // .issueId // .issue.id // .issue // "") | strings')}
+  if ! printf '%s\n' "$status" | grep -qi 'blocked' || printf '%s\n' "$status" | grep -qiE '(un|not )blocked'; then
+    kil_session_set '.blocked = ((.blocked // []) - [$k])' --arg k "$key"
+    return
+  fi
+  printf '%s' "$KIL_SESSION" | jq -e --arg k "$key" '(.blocked // []) | index([$k])' >/dev/null && return
+  kil_session_set '.blocked = ((.blocked // []) + [$k])[-50:]' --arg k "$key"
+  [ -z "$1" ] || [ "$1" != "$(kil_ticket)" ] || project=$(branch_project)
+  kil_updated "$SESSION_ID" "$project" && return
+  BLOCKED="keep-it-linear: ${1:-a ticket} is blocked. If this holds up its project, post a project update: what blocks, and what is needed."
+}
+
+branch_project() {
+  jq -rn --argjson c "$KIL_CONFIG" --argjson r "$KIL_RECORD" '$r.project // $c.default.project // ""'
+}
+
+is_other_work() {
+  [ -n "$(kil_ticket)" ] || return 1
+  [ -n "$ticket" ] && [ "$ticket" != "$(kil_ticket)" ] && return
+  case $action in
+  createissue) return ;;
+  saveissue) [ -z "$id" ] && return ;;
+  esac
+  return 1
+}
+
 linear_write() {
-  local action id="" ticket
+  local action id="" ticket BLOCKED=""
   action=$(printf '%s' "${TOOL##*__}" | tr '[:upper:]' '[:lower:]' | tr -d '_-')
   action=${action#linear}
   printf '%s' "$action" |
@@ -131,20 +194,22 @@ linear_write() {
   ticket=""
   [[ "$id" =~ ^[A-Za-z][A-Za-z0-9]*-[0-9]+$ ]] && ticket=$(printf '%s' "$id" | tr '[:lower:]' '[:upper:]')
   use_ticket_repo "$ticket" || return
+  case $action in
+  *projectupdate | *statusupdate)
+    [ "$(kil_get "$INPUT" '.tool_input.type | strings')" = initiative ] ||
+      kil_add_update "$SESSION_ID" "$(update_project)"
+    ;;
+  *issue) blocked_ticket "$ticket" ;;
+  esac
 
   # A change to another ticket, or a new ticket beside the linked one, does
   # not say anything about the work on this branch.
-  if [ -n "$(kil_ticket)" ]; then
-    [ -n "$ticket" ] && [ "$ticket" != "$(kil_ticket)" ] && return
-    case $action in
-    createissue) return ;;
-    saveissue) [ -n "$id" ] || return ;;
-    esac
+  if ! is_other_work; then
+    kil_mark_synced
+    kil_session_set 'del(.pending)'
+    kil_save_record
   fi
-  kil_mark_synced
-  kil_session_set 'del(.pending)'
-  kil_save_record
-  kil_save_session
+  if [ -n "$BLOCKED" ]; then linear_text "$BLOCKED"; else kil_save_session; fi
 }
 
 # --------------------------------------------------------- a shell command
@@ -346,7 +411,12 @@ pull_request_text() {
   if [ -n "$TICKET" ]; then
     echo "Read the ticket first, and correct the status only if it is wrong: the GitHub integration can be first."
   fi
-  [ "$PR_STATE" = merged ] && echo "Check that the doc describes what shipped."
+  [ "$PR_STATE" = merged ] || return
+  echo "Check that the doc describes what shipped."
+  # Work with no ticket and no project of its own can be a chore.
+  [ -n "$TICKET$(kil_get "$KIL_RECORD" '.project // .doc')" ] || return
+  kil_updated "$SESSION_ID" "$(branch_project)" ||
+    echo "Post a project update: what changed and what is next. Skip it for a chore."
 }
 
 # --------------------------------------------------------------- a release
@@ -542,7 +612,11 @@ release_text() {
   echo "keep-it-linear: $what It can hold the work of many branches and projects, not only this branch."
   case $(cd "$CWD" && pwd -P)/ in "$(cd "$KIL_TOP" && pwd -P)"/*) ;; *) echo "  repo     $(plain_name "${KIL_TOP##*/}")" ;; esac
   echo "Find its tickets: read the release notes and the commits since the release before it. Then correct each wrong status, and each doc that is now wrong."
-  echo "Post a project update for each project with notable work in this release."
+  if kil_updated "$SESSION_ID"; then
+    echo "A project update was just made. Post one only for a project in this release that has none."
+  else
+    echo "Post a project update for each project with notable work in this release."
+  fi
 }
 
 # The mute command cannot write in a sandbox, and it knows only one repo. So

@@ -167,6 +167,27 @@ kil_set_muted() {
   mkdir -p "${file%/*}" && echo "$2" >"$file"
 }
 
+# The project updates that the agent wrote in this session, one on a line: the
+# time and the project, or "?" when the project is not known. The file is for
+# the session and not for a repo, as the update and the release can belong to
+# different folders.
+kil_updates_file() { printf '%s.updates' "$(kil_pointer_file "$1")"; }
+
+kil_add_update() { # session id, project or ""
+  local file line
+  file=$(kil_updates_file "$1")
+  line=$(printf '%s\t%s' "$(date +%s)" "$(printf '%s' "${2:-?}" | tr '[:cntrl:]' ' ' | cut -c1-120)")
+  mkdir -p "${file%/*}" && { cat "$file" 2>/dev/null; printf '%s\n' "$line"; } | tail -n 20 | kil_write "$file"
+}
+
+# Was there a project update in the last hour? With a project, only an update
+# of that project counts, or one with no known project.
+kil_updated() { # session id, [project]
+  awk -F '\t' -v min="$(($(date +%s) - 3600))" -v all="$(($# < 2))" -v p="$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]')" '
+    $1 >= min && (all || $2 == "?" || tolower($2) == p) { found = 1 }
+    END { exit !found }' "$(kil_updates_file "$1")" 2>/dev/null
+}
+
 # When did the session start? The transcript knows. Used when the plugin sees
 # a repo for the first time in the middle of a session.
 kil_transcript_start() {
