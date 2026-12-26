@@ -71,6 +71,7 @@ linear() { # tool input [response]
 stop() { hook stop "$(jq -n --arg s "$S" --arg c "${CWD:-$PWD}" --argjson a "${1:-false}" '{session_id:$s,cwd:$c,hook_event_name:"Stop",stop_hook_active:$a}')"; }
 record() { jq -r "$1" "$R/.git/keep-it-linear/branches/$(printf '%s' "$2" | jq -sRr @uri).json"; }
 new_session() { S="$S-next"; }
+REL='{"stdout":"https://github.com/o/r/releases/tag/v1.4.0\n","stderr":""}'
 PR='{"stdout":"https://github.com/o/r/pull/7\n","stderr":""}'
 
 # ------------------------------------------------------------------ tests
@@ -81,6 +82,8 @@ t_no_config_is_silent() { # R1.S1
   git switch -qc eng-12-x; commit a; git push -q -u origin eng-12-x 2>/dev/null
   bash_tool "git push"; silent
   bash_tool "gh pr create" "$PR"; silent
+  bash_tool "gh release create v1.4.0" "$REL"; silent
+  git tag v1.4.0; bash_tool "git push origin v1.4.0"; silent
   linear mcp__linear__save_issue '{"id":"ENG-12"}'; silent
   stop; silent; ok
   [ ! -e .git/keep-it-linear ] || fail "made a state folder"
@@ -579,6 +582,132 @@ EOF
   bash_tool "$(printf 'gh pr merge 7 \\\n  --auto --squash')"; has "merges when its checks pass"
   bash_tool 'URL="$(gh pr create --title "a b" --fill)"; echo $URL' "$PR"; has "opened for ENG-12"
   bash_tool "$(printf 'cat <<X\ngh pr merge 7\nX')"; silent
+}
+t_release_published() { # R1.S1 R1.S2 R4.S2
+  local form
+  while IFS= read -r form; do
+    repo; start
+    bash_tool "$form" "$REL"; has "you published the release v1.4.0."; has "Post a project update for each project"; has "mute --session $S"
+  done <<'EOF'
+gh release create v1.4.0 --generate-notes
+gh release edit v1.4.0 --draft=false --latest 2>&1 | tail -1; git fetch -q --tags
+gh release create "$TAG" --title "v1.4.0" --notes "a; b & c"
+gh -R o/r release list; TAG=$(gh release new v1.4.0 -F notes.md)
+if [ "$(git rev-parse HEAD)" = abc ]; then gh release edit v1.4.0 --draft=false && echo ok; fi
+EOF
+  repo; start; bash_tool "gh release edit v1.4.0 --draft=false >/dev/null"; has "the release v1.4.0."
+  repo; start; bash_tool 'gh release create "$TAG" >/dev/null'; has "you published a release."
+  # Codex gives the output as a string.
+  repo; start; bash_tool "gh release create v1.4.0" '"https://github.com/o/r/releases/tag/v1.4.0"'; has "v1.4.0"
+}
+t_release_workflow() { # R1.S3 R1.S4 R2.S3
+  local form
+  repo; start; bash_tool "gh workflow run deploy.yml --ref main -f environment=production"; has "you started a production deploy (deploy.yml)."
+  repo; start; bash_tool 'gh workflow run 123 --raw-field "env=prod"'; has "a production deploy (123)"
+  repo; start; bash_tool "gh workflow run deploy-production.yml"; has "a production deploy"
+  repo; start; bash_tool "gh workflow run release.yml --ref main -f platform=android"; has "you started release.yml. If it ships to users"
+  repo; start; bash_tool 'gh workflow run deploy.yml -f environment="$ENV"'; has "If it ships to users"
+  repo; start
+  while IFS= read -r form; do bash_tool "$form"; silent; done <<'EOF'
+gh workflow run deploy.yml -f environment=dev
+gh workflow run deploy.yml -f environment=dev -f confirm_production=
+gh workflow run release.yml -f dry_run=true
+gh workflow run deploy-staging.yml
+gh workflow run release-drafter.yml
+gh workflow run runner-image.yaml -f tag=5
+gh workflow list
+EOF
+  bash_tool "gh workflow run deploy.yml -f environment=production" '"could not create workflow dispatch event: HTTP 422"'; silent
+}
+t_release_tag_push() { # R1.S5
+  local form
+  while IFS= read -r form; do
+    repo; start; git tag v1.4.0
+    bash_tool "$form" '"To github.com:o/r.git\n * [new tag]         v1.4.0 -> v1.4.0"'; has "the release v1.4.0."
+  done <<'EOF'
+git push origin v1.4.0
+git tag -a v1.4.0 -m "x" && git push -q origin main v1.4.0
+git push origin refs/tags/v1.4.0
+git push --follow-tags
+git push origin "$TAG"
+EOF
+  repo; start; git tag v1.4.0; bash_tool "git push -q origin v1.4.0"; has "v1.4.0"
+  cd "$BASE" || return; CWD="$BASE" bash_tool "git -C $R push origin v1.4.0"; silent
+  repo; start; git tag web-v1.5.0; git tag web-v1.10.0; bash_tool "git push --tags" '" * [new tag] web-v1.10.0 -> web-v1.10.0\n * [new tag] web-v1.5.0 -> web-v1.5.0"'; has "web-v1.10.0"
+  # A branch with the name of a version, a tag that is no version, a deleted tag.
+  repo; start; git branch version-1.0.2; git tag backup-1; git tag v1.4.0
+  bash_tool "git push origin version-1.0.2"; silent
+  bash_tool "git push origin backup-1"; silent
+  bash_tool "git push origin --delete v1.4.0"; silent
+  bash_tool "git push origin :refs/tags/v1.4.0"; silent
+  bash_tool "git push origin v1.4.0" '"Everything up-to-date"'; silent
+  bash_tool "git push origin v1.4.0" '" ! [rejected] v1.4.0 -> v1.4.0 (already exists)"'; silent
+}
+t_release_once() { # R1.S6
+  repo; start; git tag v1.4.0; bash_tool "git push origin v1.4.0"; has "v1.4.0"
+  bash_tool "gh release create v1.4.0" "$REL"; silent
+  bash_tool "gh workflow run release.yml -f platform=ios"; silent
+  bash_tool "gh release create v1.4.1" '"https://github.com/o/r/releases/tag/v1.4.1"'; has "v1.4.1"
+  stop; silent
+}
+t_release_in_another_folder() { # R1.S7 R2.S5
+  local first
+  repo; git remote add gh https://github.com/Own/thing.git; start; first=$R
+  git init -q "$BASE/plain$N"; cd "$BASE/plain$N" || return; commit x
+  bash_tool "gh release edit v1.4.0 -R own/thing --draft=false" '"https://github.com/own/thing/releases/tag/v1.4.0"'
+  has "the release v1.4.0."; has "  repo     ${first##*/}"
+  bash_tool 'gh release edit v1.4.1 -R "$R" --draft=false' '"https://github.com/own/thing/releases/tag/v1.4.1"'; has "v1.4.1"
+  bash_tool "gh release create v2.0.0 -R other/thing"; silent
+  bash_tool "gh release create v2.0.0"; silent
+  cd "$first" || return
+  bash_tool "cd $BASE/plain$N && gh release create v2.0.0"; silent
+  bash_tool "gh release create v2.0.0 -R other/thing"; silent
+  bash_tool "gh release create v2.0.0 -R own/thing"; has "v2.0.0"; hasnt "  repo "
+}
+t_release_not_an_event() { # R2.S1 R2.S2
+  local form
+  repo; start
+  while IFS= read -r form; do bash_tool "$(printf '%b' "$form")" "$REL"; silent; done <<'EOF'
+gh release create v1.4.0 --draft
+gh release create v1.4.0 -d --title "--draft=false"
+gh release edit v1.4.0 --notes "--draft=false"
+gh release edit v1.4.0 --draft
+gh release create --help
+gh release view v1.4.0
+gh release list
+gh release delete v1.4.0
+git commit -m "gh release create v1.4.0"
+cat <<X\ngh release create v1.4.0\nX
+# gh release create v1.4.0
+EOF
+  bash_tool "gh release create v1.4.0" '"a release with the same tag name already exists: v1.4.0"'; silent
+  bash_tool "gh release edit v1.4.0 --draft=false" '"release not found"'; silent
+  bash_tool "gh release create v1.4.0" '"Exit code: 1\nOutput:\nboom"'; silent
+}
+t_release_many_projects() { # R3.S1 R3.S4
+  repo bare
+  jq -n '{teams: ["ENG"], projects: [range(28) | {name: "Project \(.)"}]}' | "$KIL" config set >/dev/null
+  start; bash_tool "gh release edit v1.4.0 --draft=false" "$REL"
+  has "read the release notes and the commits since the release before it"; has "each wrong status"; has "each doc"
+  hasnt "Project 1"
+  [ "$(printf '%s\n' "$OUT" | grep -vc '^If you have no Linear tools')" -le 6 ] || fail "too long: $OUT"
+}
+t_release_is_not_the_branch() { # R3.S2 R3.S3
+  repo; git switch -qc eng-12-x; start; commit a; bash_tool "gh release create v1.4.0" "$REL"; has "v1.4.0"; hasnt "ENG-12"
+  # The work of the branch is not in a release that ships main.
+  stop; has "ENG-12"
+  repo; git switch -qc chore; start; "$KIL" link --none >/dev/null; bash_tool "gh release create v1.4.0" "$REL"; has "v1.4.0"
+  repo; start; git switch -qc topic; bash_tool "gh release create v1.4.0" "$REL"; hasnt "no ticket"; bash_tool ls; has "no ticket"
+}
+t_release_edge_cases() {
+  repo; git switch -qc eng-12-x; start; commit a; bash_tool "gh pr create" "$PR"
+  git switch -q main; git merge -q --no-ff --no-edit eng-12-x
+  bash_tool "gh pr merge 7 --merge && gh release create v1.4.0 && gh workflow run deploy.yml -f environment=production" "$REL"
+  has "the release v1.4.0."; hasnt "ENG-12"; hasnt "deploy.yml"
+  [ "$(record .pr.state eng-12-x)" = merged ] || fail "the record is not merged"
+  stop; silent
+  repo; start; bash_tool "gh release create v1.4.0" "$REL" '{"agent_id":"a1"}'; silent; stop; has "the release v1.4.0."; stop; silent
+  repo; start; bash_tool "$KIL mute --session $S"; bash_tool "gh release create v1.4.0" "$REL"; silent
 }
 t_harness_files() { # R9.S1
   local a b
