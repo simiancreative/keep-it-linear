@@ -19,7 +19,7 @@ keep-it-linear: reminders that keep Linear up to date
   link [--ticket ID] [--ticket-url URL] [--project NAME] [--project-url URL]
        [--doc NAME] [--doc-url URL]
                                   link the current branch
-  link --none                     this branch needs no ticket and no reminders
+  link --none                     this branch needs no ticket: no reminders, except after a release
   link --clear                    remove the link of the current branch
   status                          print the link and what Linear does not have
   mute --session ID [--off]       stop (or start) the reminders of one session
@@ -130,7 +130,7 @@ status_text() {
   local behind pr
   printf 'branch "%s"\n' "$KIL_BRANCH"
   if [ "$(kil_get "$KIL_RECORD" .none)" = true ]; then
-    echo "  needs no ticket: no reminders"
+    echo "  needs no ticket: no reminders, except after a release"
     return
   fi
   kil_describe

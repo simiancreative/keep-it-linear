@@ -78,7 +78,7 @@ A branch name with a ticket ID, such as `eng-12-rate-limit`, gives the ticket wi
 ## Stop the reminders
 
 - For one session: tell the agent that you want no more Linear reminders.
-- For one branch: tell the agent that this branch needs no ticket.
+- For one branch: tell the agent that this branch needs no ticket. A release still gives a reminder, because it holds the work of other branches.
 - For one repo: delete `.git/keep-it-linear/config.json`.
 
 ## Limits

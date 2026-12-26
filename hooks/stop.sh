@@ -25,7 +25,7 @@ check_branch() { # folder, branch, checked-out branch
   kil_load_commits
   kil_load_record
 
-  part=$(kil_get "$KIL_SESSION" .pending)
+  part=$(kil_get "$KIL_SESSION" '[.pending, .kept[]?.text | strings] | join("\n\n")')
   count=$(kil_count turn)
   [ "$(kil_get "$KIL_RECORD" .none)" = true ] && count=0
   if [ "${count:-0}" -gt 0 ]; then
@@ -42,7 +42,7 @@ check_branch() { # folder, branch, checked-out branch
     kil_mark_reminded
   fi
   [ -n "$part" ] || return
-  kil_session_set 'del(.pending)'
+  kil_session_set 'del(.pending, .kept)'
   # With no saved record the same reminder can come again, so stay silent.
   kil_save_record && kil_save_session || return
   TEXT="${TEXT:+$TEXT

@@ -769,6 +769,88 @@ t_skill_has_the_steps() { # R6.S1 R6.S2
     grep -qxF "$heading" "$ROOT/skills/update/SKILL.md" || fail "no \"$heading\" in the update skill"
   done
 }
+t_release_with_other_events() {
+  # A push and a release: the end of the turn asks for the branch.
+  repo; git switch -qc eng-12-x; start; commit a; git push -q -u origin eng-12-x 2>/dev/null
+  bash_tool "git push && gh release create v1.4.0" "$REL"; has "v1.4.0"; hasnt "ENG-12"; stop; has "ENG-12"; stop; silent
+  # A workflow that is perhaps no release: both texts, in one reminder.
+  repo; git switch -qc eng-12-x; start; commit a; git push -q -u origin eng-12-x 2>/dev/null
+  bash_tool "git push && gh workflow run deploy.yml --ref eng-12-x"; has "you pushed 1 commit"; has "ENG-12"; has "you started deploy.yml. If"; stop; silent
+  repo; git switch -qc eng-12-x; start; commit a; bash_tool "gh pr create" "$PR"
+  bash_tool "gh pr merge 7 --squash && gh workflow run release.yml -f platform=ios"; has "merged for ENG-12"; has "you started release.yml"
+  repo; start; commit a; bash_tool "gh workflow run publish-docs.yml"; has "If it ships"; stop; has "1 commit since"
+  # A possible release does not hide a real deploy, and a release does.
+  repo; start; bash_tool "gh workflow run release.yml -f platform=ios"; has "If it ships"
+  bash_tool "gh workflow run release.yml -f platform=android"; silent
+  bash_tool "gh workflow run deploy.yml -f environment=production"; has "a production deploy"
+  bash_tool "gh workflow run deploy.yml -f environment=production"; silent
+  bash_tool 'gh release create "$TAG" >/dev/null'; has "you published a release."
+  # A tag and a workflow, in each order.
+  repo; start; git tag v1.4.0; bash_tool "git push origin v1.4.0 && gh workflow run release.yml"; has "the release v1.4.0."; hasnt "release.yml"
+  repo; start; git tag v1.4.0; bash_tool "gh workflow run release.yml && git push origin v1.4.0"; has "the release v1.4.0."
+  repo; start; git tag v1.4.0; bash_tool "git push && git push origin v1.4.0" '"Everything up-to-date\nTo x\n * [new tag] v1.4.0 -> v1.4.0"'; has "v1.4.0"
+  repo; start; git tag v1.4.0; bash_tool "git fetch --tags; git push --tags" '"From x\n * [new tag] v1.4.0 -> v1.4.0\nEverything up-to-date"'; silent
+}
+t_release_keeps_no_token() {
+  repo; start; bash_tool "GH_TOKEN=ghp_abc123 gh release create v1.4.0" "$REL"; has "the release v1.4.0."; hasnt "abc123"
+  bash_tool "GH_TOKEN=ghp_abc123 gh workflow run deploy.yml -f environment=prod"; silent
+  bash_tool "GH_TOKEN=ghp_abc123 gh pr merge"; hasnt "abc123"
+  ! grep -rq abc123 .git/keep-it-linear "$CLAUDE_PLUGIN_DATA/active/$S"* || fail "a file has the token"
+  repo; start; git tag v1.4.0; bash_tool "git push gh v1.4.0"; has "the release v1.4.0."
+  repo; start; bash_tool 'gh release create "$T"' '"https://github.com/o/r/releases/tag/web%2Fv1.4.0"'; has "the release web/v1.4.0."
+}
+t_release_workflow_inputs() { # R1.S3 R1.S4 R2.S3
+  local kind form
+  while IFS='|' read -r kind form; do
+    repo; start; bash_tool "gh workflow run $form"
+    case $kind in deploy) has "a production deploy" ;; maybe) has "If it ships" ;; *) silent ;; esac
+  done <<'EOF'
+deploy|deploy.yml -f environment=production -f target=api
+deploy|deploy.yml -f target=api -f environment=prod-eu
+deploy|"Deploy to production"
+maybe|release.yml -f target=android
+maybe|deploy.yml -f environment=eu
+silent|deploy.yml -f environment=dev -f confirm=PROD
+silent|deploy.yml -f target=staging
+silent|deploy.yml -f environment=pre-prod
+silent|"Run the tests"
+EOF
+}
+t_release_and_merge_from_another_folder() {
+  repo; git remote add gh https://github.com/own/thing.git; git switch -qc eng-12-x; start; commit a; bash_tool "gh pr create" "$PR"
+  CWD=$BASE bash_tool "gh pr merge 7 -R own/thing && gh release create v1.4.0 -R own/thing" "$REL"; has "v1.4.0"
+  [ "$(record .pr.state eng-12-x)" = merged ] || fail "the record is not merged"
+}
+t_subagent_text_stays() { # R4.S3
+  repo; git switch -qc eng-12-x; start
+  bash_tool "gh release create v1.4.0" "$REL" '{"agent_id":"a1"}'; silent
+  hook post-tool "$(jq -n --arg s "$S" --arg c "$PWD" '{session_id:$s,cwd:$c,agent_id:"a1",tool_name:"mcp__linear__save_issue",tool_input:{id:"ENG-12",state:"Blocked"},tool_response:"{}"}')"; silent
+  linear mcp__linear__save_comment '{"issueId":"ENG-12"}'
+  stop; has "the release v1.4.0."; has "ENG-12 is blocked"; stop; silent
+}
+t_new_ticket_beside_the_branch() { # R5.S2 of the first spec
+  repo; git switch -qc eng-12-x; start; commit a
+  linear mcp__linear__create_issue '{"title":"a follow-up"}'; stop; has "ENG-12"
+  linear mcp__linear__create_issue '{"title":"a","state":"Blocked"}'; has "a ticket is blocked"
+  linear mcp__linear__create_issue '{"title":"b","state":"Blocked"}'; has "a ticket is blocked"
+}
+# shellcheck disable=SC1112  # the config changes a single quote to this one
+t_project_of_the_ticket() { # R5.S1 R5.S4
+  local many='{"teams":["ENG"],"projects":[{"name":"Payments API","url":"https://linear.app/x/project/payments-api-1a2b3c4d5e6f"},{"name":"Payments","url":"https://linear.app/x/project/payments-9a8b7c6d5e4f"},{"name":"Ross’s app"}]}'
+  local ticket='{"content":[{"type":"text","text":"{\"id\":\"ENG-12\",\"project\":\"Payments\"}"}]}' given
+  for given in "Payments" "payments-9a8b7c6d5e4f" "9a8b7c6d5e4f" "https://linear.app/x/project/payments-9a8b7c6d5e4f/overview"; do
+    repo; printf '%s' "$many" | "$KIL" config set >/dev/null; git switch -qc eng-12-x; start; commit a; bash_tool "gh pr create" "$PR"
+    linear mcp__linear__get_issue '{"id":"ENG-12"}' "$ticket"
+    linear mcp__linear__save_status_update "$(jq -n --arg p "$given" '{project: $p}')" "$UPDATED"
+    bash_tool "gh pr merge 7"; has "merged for ENG-12"; hasnt "Post a project"
+  done
+  repo; printf '%s' "$many" | "$KIL" config set >/dev/null; git switch -qc eng-12-x; start; commit a; bash_tool "gh pr create" "$PR"
+  linear mcp__linear__save_status_update "{\"project\":\"Ross's app\"}" "$UPDATED"
+  # Nothing says which project the ticket has, so there is no second request.
+  bash_tool "gh pr merge 7"; hasnt "Post a project"
+  linear mcp__linear__get_issue '{"id":"ENG-12"}' "$ticket"; bash_tool "gh pr merge 7"; has "$ASK"
+  "$KIL" link --project "Ross’s app" >/dev/null; bash_tool "gh pr merge 7"; hasnt "Post a project"
+}
 t_harness_files() { # R9.S1
   local a b
   a=$(jq -S '[.hooks | to_entries[] | {e: .key, h: [.value[].hooks[].command]}]' "$ROOT/hooks/claude.json")

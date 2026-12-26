@@ -120,14 +120,39 @@ use_ticket_repo() { # ticket or ""
 # The project of a project update: a name of the config, another text from the
 # write, or nothing when the write has only an ID that nobody can read.
 update_project() {
-  printf '%s' "$INPUT" | jq -r --argjson c "$KIL_CONFIG" --arg response "$RESPONSE" '
+  printf '%s' "$INPUT" | jq -r --argjson c "$KIL_CONFIG" --arg response "$RESPONSE" "$KIL_JQ_NAME"'
     def texts: strings, (objects | .name, .id | strings);
-    ([.tool_input | .project, .projectName, .projectId, .project_id | texts | select(. != "")]
-      + [$response | fromjson? | .. | objects | .project? | texts]) as $given
-    | [$given[] as $g | $c.projects[]
-        | select((.name | ascii_downcase) == ($g | ascii_downcase)
-          or (($g | length) > 7 and (.url | ascii_downcase | contains($g | ascii_downcase)))) | .name][0]
+    # The part of a project link that names the project: "billing-1a2b3c4d5e6f".
+    def slug: split("/project/") | last | split("/")[0];
+    ([.tool_input | .project, .projectName, .projectId, .project_id | texts | select(. != "") | name]
+      + [$response | fromjson? | .. | objects | .project? | texts | name]) as $given
+    | [$given[] | ascii_downcase] as $low
+    | [$c.projects[] | select(.name | ascii_downcase | IN($low[])) | .name][0]
+      // [$c.projects[] | select(.url != "") | (.url | ascii_downcase | slug) as $s
+          | select(any($low[]; slug as $g | $g == $s or (($g | test("^[0-9a-f]{8,}$")) and ($s | endswith("-" + $g))))) | .name][0]
       // [$given[] | select(test("^[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}$") | not)][0] // ""'
+}
+
+# Writes down the project of each ticket that Linear shows, so that a later
+# reminder knows if a project update was for the project of the ticket.
+learn_projects() {
+  local file lines
+  [ -n "$(kil_folders "$SESSION_ID")" ] || return
+  lines=$(jq -rn --arg response "$RESPONSE" "$KIL_JQ_NAME"'
+    $response | fromjson? | .. | objects
+    | ([.identifier, .id | strings | select(test("^[A-Za-z][A-Za-z0-9]*-[0-9]+$"))][0] // empty) as $ticket
+    | (.project | strings, (objects | .name | strings)) as $p
+    | select($p != "" and ($p | test("^[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}$") | not))
+    | "\($ticket | ascii_upcase)\t\($p | name)"' | head -n 100)
+  [ -n "$lines" ] || return
+  file=$(kil_projects_file "$SESSION_ID")
+  { cat "$file"; printf '%s\n' "$lines"; } | tail -n 300 | kil_write "$file"
+}
+
+# Keeps a text of a subagent for the end of the turn. A Linear write for the
+# branch does not delete it, as it is not about the work of the branch.
+keep_text() { # kind, text
+  kil_session_set '.kept = ((.kept // []) + [{kind: $k, text: $t}])' --arg k "$1" --arg t "$2"
 }
 
 # Gives a text about a Linear write. A subagent does not get it, so the end of
@@ -135,7 +160,7 @@ update_project() {
 linear_text() {
   local text="$1
 Use the keep-it-linear update skill for each change."
-  [ -z "$AGENT" ] || kil_session_set '.pending = (if .pending then .pending + "\n\n" else "" end) + $t' --arg t "$text"
+  [ -z "$AGENT" ] || keep_text blocked "$text"
   kil_save_session
   [ -n "$AGENT" ] || kil_muted "$SESSION_ID" || kil_emit_context PostToolUse "$text
 $(kil_footer "$SESSION_ID")"
@@ -144,7 +169,7 @@ $(kil_footer "$SESSION_ID")"
 # Sets BLOCKED to a text when this write gave a ticket a "blocked" status. Once
 # for each ticket, until the ticket gets another status.
 blocked_ticket() { # ticket or ""
-  local status key project=""
+  local status key project
   BLOCKED=""
   # With only the ID of a status, the answer of Linear can have its name.
   status=$(printf '%s' "$INPUT" | jq -r --arg response "$RESPONSE" '
@@ -159,23 +184,35 @@ blocked_ticket() { # ticket or ""
     kil_session_set '.blocked = ((.blocked // []) - [$k])' --arg k "$key"
     return
   fi
-  printf '%s' "$KIL_SESSION" | jq -e --arg k "$key" '(.blocked // []) | index([$k])' >/dev/null && return
-  kil_session_set '.blocked = ((.blocked // []) + [$k])[-50:]' --arg k "$key"
-  [ -z "$1" ] || [ "$1" != "$(kil_ticket)" ] || project=$(branch_project)
+  # A new ticket has no ID here.
+  if [ -n "$key" ]; then
+    printf '%s' "$KIL_SESSION" | jq -e --arg k "$key" '(.blocked // []) | index([$k])' >/dev/null && return
+    kil_session_set '.blocked = ((.blocked // []) + [$k])[-50:]' --arg k "$key"
+  fi
+  if [ -n "$1" ] && [ "$1" = "$(kil_ticket)" ]; then
+    project=$(branch_project)
+  else
+    project=$(kil_ticket_project "$SESSION_ID" "$1")
+  fi
   kil_updated "$SESSION_ID" "$project" && return
   BLOCKED="keep-it-linear: ${1:-a ticket} is blocked. If this holds up its project, post a project update: what blocks, and what is needed."
 }
 
+# The project of the branch: from the link, else from the ticket when Linear
+# showed it in this session, else the default.
 branch_project() {
-  jq -rn --argjson c "$KIL_CONFIG" --argjson r "$KIL_RECORD" '$r.project // $c.default.project // ""'
+  local project
+  project=$(kil_get "$KIL_RECORD" .project)
+  [ -n "$project" ] || project=$(kil_ticket_project "$SESSION_ID" "$(kil_ticket)")
+  printf '%s' "${project:-$(kil_get "$KIL_CONFIG" .default.project)}"
 }
 
 is_other_work() {
   [ -n "$(kil_ticket)" ] || return 1
-  [ -n "$ticket" ] && [ "$ticket" != "$(kil_ticket)" ] && return
+  [ -n "$ticket" ] && [ "$ticket" != "$(kil_ticket)" ] && return 0
   case $action in
-  createissue) return ;;
-  saveissue) [ -z "$id" ] && return ;;
+  createissue) return 0 ;;
+  saveissue) [ -z "$id" ] && return 0 ;;
   esac
   return 1
 }
@@ -184,9 +221,10 @@ linear_write() {
   local action id="" ticket BLOCKED=""
   action=$(printf '%s' "${TOOL##*__}" | tr '[:upper:]' '[:lower:]' | tr -d '_-')
   action=${action#linear}
+  RESPONSE=$(response_text)
+  learn_projects
   printf '%s' "$action" |
     grep -qE '^(save|create|add|update|edit|post|bulkupdate)(issue|document|comment|project|projectupdate|statusupdate|milestone|projectmilestone)$' || return
-  RESPONSE=$(response_text)
   response_failed && return
   printf '%s\n' "$RESPONSE" | head -n 1 | grep -qiE '^(MCP )?error' && return
 
@@ -196,8 +234,10 @@ linear_write() {
   use_ticket_repo "$ticket" || return
   case $action in
   *projectupdate | *statusupdate)
-    [ "$(kil_get "$INPUT" '.tool_input.type | strings')" = initiative ] ||
+    if [ "$(kil_get "$INPUT" '.tool_input.type | strings')" != initiative ]; then
       kil_add_update "$SESSION_ID" "$(update_project)"
+      kil_session_set '.kept = [.kept[]? | select(.kind != "blocked")]'
+    fi
     ;;
   *issue) blocked_ticket "$ticket" ;;
   esac
@@ -257,11 +297,17 @@ plain_command() {
     }'
 }
 
+# Removes what is before the command: a separator, a word of the shell, and each
+# variable, as its value can be a token.
+command_only() {
+  sed -E 's/^[;&|([:space:]]*(([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*|then|do|else|if|!|time)[[:space:]]+)*//'
+}
+
 # Prints the last "gh pr" command that changes a pull request.
 pull_request_line() {
   plain_command |
     grep -oE '(^|[;&|(])[[:space:]]*([A-Za-z_]+=[^[:space:]]* )*gh[[:space:]]+((-R|--repo)[[:space:]]+[^[:space:]]+[[:space:]]+)?pr[[:space:]]+(create|ready|merge|close|reopen)([^;&|]*)' |
-    tail -n 1
+    tail -n 1 | command_only
 }
 
 # Is owner/name (or a link to it) a remote of this repo?
@@ -425,13 +471,14 @@ pull_request_text() {
 release_lines() {
   case $COMMAND in *release* | *workflow* | *push*) ;; *) return ;; esac
   plain_command |
-    grep -oE '(^|[;&|(])[[:space:]]*(([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*|then|do|else|if|!|time)[[:space:]]+)*(gh[[:space:]]+((-R|--repo)[[:space:]=]+[^[:space:]]+[[:space:]]+)?(release[[:space:]]+(create|new|edit)|workflow[[:space:]]+run)|git([[:space:]]+-[cC][[:space:]]+[^[:space:]]+)*[[:space:]]+push)([[:space:]][^;&|]*)?'
+    grep -oE '(^|[;&|(])[[:space:]]*(([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*|then|do|else|if|!|time)[[:space:]]+)*(gh[[:space:]]+((-R|--repo)[[:space:]=]+[^[:space:]]+[[:space:]]+)?(release[[:space:]]+(create|new|edit)|workflow[[:space:]]+run)|git([[:space:]]+-[cC][[:space:]]+[^[:space:]]+)*[[:space:]]+push)([[:space:]][^;&|]*)?' |
+    command_only
 }
 
 # A name that is safe in the text of a reminder, or nothing for a variable.
 plain_name() {
   case $1 in TEXT | *'$'* | *'`'*) return ;; esac
-  printf '%s' "$1" | tr -cd 'A-Za-z0-9._/@+-' | cut -c1-80
+  printf '%s' "$1" | tr -cd 'A-Za-z0-9._/@+ -' | cut -c1-80
 }
 
 gh_failed() {
@@ -439,9 +486,13 @@ gh_failed() {
     grep -qiE '^(X |GraphQL:|HTTP [45]|failed |could not |error|fatal:|release not found|a release with the same tag|unknown (flag|command|shorthand)|To get started with GitHub CLI)'
 }
 
-# Where does a "gh workflow run" deploy? Prints deploy, maybe or nothing.
+# Where does a "gh workflow run" deploy? Prints deploy, maybe or nothing. An
+# input for the environment says the most, then a "production" in another input,
+# then the name of the workflow.
 workflow_kind() { # workflow name, then its inputs as key=value
-  local name input key value unclear="" target=""
+  local name input key value env="" other="" words
+  local prod='^prod(uction)?([-_.].*)?$'
+  local test='^(dev|develop|development|local|test|testing|staging|stage|preview|qa|uat|sandbox|demo|pre-?prod(uction)?|non-?prod(uction)?)([-_.0-9].*)?$'
   name=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
   shift
   for input in "$@"; do
@@ -449,32 +500,32 @@ workflow_kind() { # workflow name, then its inputs as key=value
     key=${input%%=*} value=${input#*=}
     case $key=$value in dry_run=true | dry-run=true | dryrun=true) return ;; esac
     case $key in
-    env | environment | target | target_env | target_environment | deploy_env | stage)
-      case $value in
-      prod | production) target=prod ;;
-      text | *'$'* | *'`'*) unclear=1 ;;
-      *) return ;;
-      esac
+    env | environment | target_env | target_environment | target-environment | deploy_env)
+      if [[ "$value" =~ $prod ]]; then env=prod; elif [[ "$value" =~ $test ]]; then env=${env:-test}; else env=${env:-unclear}; fi
       ;;
-    *) case $value in prod | production) target=${target:-prod} ;; esac ;;
+    target | stage)
+      if [[ "$value" =~ $prod ]]; then other=prod; elif [[ "$value" =~ $test ]]; then other=${other:-test}; fi
+      ;;
+    *) [[ ! "$value" =~ $prod ]] || other=prod ;;
     esac
   done
-  if [ -n "$target" ]; then
-    echo deploy
-  elif printf '%s' "$name" | grep -qE '(^|[^a-z])(dev|development|staging|preview|test|draft|drafter)([^a-z]|$)'; then
-    return
-  elif [ -z "$unclear" ] && printf '%s' "$name" | grep -qE '(^|[^a-z])(prod|production)([^a-z]|$)'; then
-    echo deploy
-  elif printf '%s' "$name" | grep -qE '(^|[^a-z])(release|deploy|publish|prod|production)([^a-z]|$)'; then
-    echo maybe
-  fi
+  words=" $(printf '%s' "$name" | tr -cs '[:lower:]' ' ') "
+  case $env:$other in
+  prod:* | unclear:prod | :prod) echo deploy && return ;;
+  test:* | *:test) return ;;
+  esac
+  case $words in
+  *" dev "* | *" development "* | *" staging "* | *" preview "* | *" test "* | *" draft "* | *" drafter "*) ;;
+  *" prod "* | *" production "*) if [ -n "$env" ]; then echo maybe; else echo deploy; fi ;;
+  *" release "* | *" deploy "* | *" publish "*) echo maybe ;;
+  esac
 }
 
 # Reads one "gh release" or "gh workflow run" command that worked.
 gh_release_event() { # line
   local word i what="" name="" draft="" repo="" url="" kind=""
   local -a words fields=()
-  read -ra words <<<"${1#*gh}"
+  read -ra words <<<"${1#gh}"
   for ((i = 0; i < ${#words[@]}; i++)); do
     word=${words[i]%)}
     case $what:$word in
@@ -497,6 +548,9 @@ gh_release_event() { # line
   repo=${repo%)}
   if [ "$what" = workflow ]; then
     gh_failed && return
+    # A name with a space is in quotes, so only the full command has it.
+    [ "$name" != TEXT ] || name=$(printf '%s\n' "$COMMAND" |
+      grep -oE "workflow[[:space:]]+run[[:space:]]+(\"[^\"]+\"|'[^']+')" | tail -n 1 | sed -E "s/^[^\"']*.//; s/.\$//")
     kind=$(workflow_kind "$name" ${fields[@]+"${fields[@]}"})
     [ -n "$kind" ] || return
     # A release in the same command says more than its deploy.
@@ -508,6 +562,7 @@ gh_release_event() { # line
     kind=release
     name=$(plain_name "$name")
     url=$(printf '%s\n' "$RESPONSE" | grep -oE 'https://[^[:space:]"]+/releases/tag/[^[:space:]"]+' |
+      sed 's/%2[Ff]/\//g; s/%2[Bb]/+/g; s/%40/@/g' |
       { if [ -n "$name" ]; then grep -E -- "/tag/$(printf '%s' "$name" | sed 's/[.+]/\\&/g')\$"; else cat; fi; } | tail -n 1)
     [ -n "$url" ] || ! gh_failed || return
     [ -n "$name" ] || name=${url##*/releases/tag/}
@@ -518,13 +573,21 @@ gh_release_event() { # line
   REL_KIND=$kind REL_NAME=$(plain_name "$name") REL_REPO=$repo
 }
 
-# Reads one "git push" that worked. Adds the names that can be a version tag.
+# Prints the new tags in the output of a push. A fetch shows its new tags in the
+# same form, but under "From" and not under "To".
+pushed_tags() {
+  printf '%s\n' "$RESPONSE" | awk '
+    /^From / { fetch = 1 }
+    /^To / { fetch = 0 }
+    !fetch && /\[new tag\].* -> / { sub(/.*\[new tag\].* -> /, ""); print $1 }'
+}
+
+# Reads one "git push". Adds the names that can be a version tag. A new tag in
+# the output is a proof, also when another push of the command failed.
 tag_push_event() { # line
-  local word i remote="" names="" all=""
+  local word i remote="" names="" all="" new
   local -a words
-  printf '%s\n' "$RESPONSE" | grep -qE '^(error:|fatal:|Everything up-to-date)|! \[' && return
-  response_failed && return
-  read -ra words <<<"${1#*push}"
+  read -ra words <<<"$(printf '%s' "$1" | sed -E 's/^git([[:space:]]+-[cC][[:space:]]+[^[:space:]]+)*[[:space:]]+push//')"
   for ((i = 0; i < ${#words[@]}; i++)); do
     word=${words[i]%)}
     case $word in
@@ -538,38 +601,47 @@ tag_push_event() { # line
       ;;
     esac
   done
-  [ -z "$all" ] || names="$names$(printf '%s\n' "$RESPONSE" | sed -nE 's/.*\[new tag\].* -> ([^[:space:]]+).*/\1/p')"
-  names=$(printf '%s\n' "$names" | sed -E 's#^\+?(refs/tags/)?##' |
+  new=$(pushed_tags)
+  names=$(printf '%s\n' "$names" | sed -E 's#^\+?(refs/tags/)?##' | grep .)
+  if [ -n "$all" ]; then
+    names="$names"$'\n'"$new"
+  elif [ -n "$new" ] && printf '%s\n' "$new" | grep -qxF -- "$names"; then
+    names=$(printf '%s\n' "$new" | grep -xF -- "$names")
+  elif response_failed || printf '%s\n' "$RESPONSE" | grep -qE '^(error:|fatal:|Everything up-to-date)|! \['; then
+    return
+  fi
+  names=$(printf '%s\n' "$names" |
     grep -E '^([A-Za-z0-9._/@+-]*[-_@/])?v?[0-9]+\.[0-9]+(\.[0-9]+)*([-+.][0-9A-Za-z.+-]+)?$')
-  [ -n "$names" ] && [ -z "$REL_KIND" ] || return
-  REL_KIND=tag REL_TAGS=$names
+  [ -n "$names" ] || return
+  REL_TAGS="$REL_TAGS$names"$'\n'
+  REL_KIND=${REL_KIND:-tag}
 }
 
 # Sets REL_KIND for a command that shipped something: release, deploy, maybe (a
-# workflow that can be a deploy) or tag (REL_TAGS has names that can be tags).
+# workflow that can be a deploy) or tag. REL_TAGS has names that can be tags.
 # Sets REL_NAME, and REL_REPO when the command names a repo.
 release_event() {
   local line
   REL_KIND="" REL_NAME="" REL_REPO="" REL_TAGS=""
   while IFS= read -r line; do
-    if printf '%s' "$line" | grep -qE '(^|[^A-Za-z0-9_-])gh[[:space:]]'; then
-      gh_release_event "$line"
-    elif [ -n "$line" ]; then
-      tag_push_event "$line"
-    fi
+    case $line in
+    gh[[:space:]]*) gh_release_event "$line" ;;
+    git[[:space:]]*) tag_push_event "$line" ;;
+    esac
   done <<<"$(release_lines)"
 }
 
 # Finds the repo of the command, or for a release the repo that it names, from
 # the folders of this session.
 use_repo() {
-  local folder
+  local folder pr_repo
   if [ -n "$REL_REPO" ]; then
     use_command_repo && is_this_repo "$REL_REPO" && return
     while IFS= read -r folder; do
       { [ -n "$folder" ] && kil_repo "$folder" && is_this_repo "$REL_REPO" && kil_config; } || continue
-      # The pull request of this command belongs to another repo.
-      PR_LINE=""
+      # Else the pull request of this command belongs to another repo.
+      pr_repo=$(printf '%s' "$PR_LINE" | sed -nE 's/.*[[:space:]](-R|--repo)[[:space:]=]+([^[:space:]]+).*/\2/p')
+      { [ -n "$pr_repo" ] && is_this_repo "$pr_repo"; } || PR_LINE=""
       return
     done < <(
       kil_folders "$SESSION_ID"
@@ -582,24 +654,32 @@ use_repo() {
 
 # Is this release news? Needs the session. A branch can have the name of a
 # version, so a tag must exist. A workflow in the hour after a release is almost
-# always the deploy of that release.
+# always the deploy of that release. After a workflow that is perhaps no release,
+# only another such workflow is silent.
 release_is_new() {
-  local tag now
+  local tag now field=releasedAt
   now=$(date +%s)
-  if [ "$REL_KIND" = tag ]; then
+  if [ -n "$REL_TAGS" ] && [ "$REL_KIND" != release ]; then
     while IFS= read -r tag; do
-      git -C "$KIL_TOP" show-ref --verify --quiet "refs/tags/$tag" && REL_NAME=$(plain_name "$tag")
+      git -C "$KIL_TOP" show-ref --verify --quiet "refs/tags/$tag" || continue
+      REL_KIND=release REL_NAME=$(plain_name "$tag")
     done <<<"$(printf '%s\n' "$REL_TAGS" | sort -V)"
-    [ -n "$REL_NAME" ] || return 1
-    REL_KIND=release
   fi
-  if [ "$REL_KIND" = release ] && [ -n "$REL_NAME" ]; then
-    printf '%s' "$KIL_SESSION" | jq -e --arg n "$REL_NAME" '(.released // []) | index([$n])' >/dev/null && return 1
-    kil_session_set '.released = ((.released // []) + [$n])[-50:]' --arg n "$REL_NAME"
-  else
-    printf '%s' "$KIL_SESSION" | jq -e --argjson now "$now" '(.releasedAt // 0) > $now - 3600' >/dev/null && return 1
-  fi
-  kil_session_set '.releasedAt = $now' --argjson now "$now"
+  case $REL_KIND in
+  tag) return 1 ;;
+  release)
+    if [ -n "$REL_NAME" ]; then
+      printf '%s' "$KIL_SESSION" | jq -e --arg n "$REL_NAME" '(.released // []) | index([$n])' >/dev/null && return 1
+      kil_session_set '.released = ((.released // []) + [$n])[-50:]' --arg n "$REL_NAME"
+    fi
+    ;;
+  *)
+    printf '%s' "$KIL_SESSION" | jq -e --argjson now "$now" --arg kind "$REL_KIND" \
+      '[.releasedAt, (if $kind == "maybe" then .maybeAt else null end) | numbers] | any(. > $now - 3600)' >/dev/null && return 1
+    [ "$REL_KIND" = deploy ] || field=maybeAt
+    ;;
+  esac
+  kil_session_set '.[$f] = $now' --arg f "$field" --argjson now "$now"
 }
 
 release_text() {
@@ -655,7 +735,7 @@ leave_branch() {
 }
 
 shell_command() {
-  local text="" help="" before_sha branch
+  local text="" help="" before_sha branch shipped=""
   COMMAND=$(kil_get "$INPUT" '.tool_input.command | if type == "array" then join(" ") else . end')
   RESPONSE=$(response_text)
   PR_LINE=$(pull_request_line)
@@ -664,6 +744,7 @@ shell_command() {
   use_repo || return
   load_all
   [ -z "$REL_KIND" ] || release_is_new || REL_KIND=""
+  case $REL_KIND in release | deploy) shipped=1 ;; esac
   BEFORE=$(printf '%s' "$KIL_SESSION" | jq -r --arg top "$KIL_TOP" '.dirs[$top] // empty')
   kil_session_set '.dirs[$top] = $branch' --arg top "$KIL_TOP" --arg branch "$KIL_BRANCH"
   kil_set_active "$SESSION_ID"
@@ -696,6 +777,10 @@ shell_command() {
       kil_set_asked
       kil_mark_reminded
     fi
+  elif [ -n "$shipped" ]; then
+    # The release has the work of main. The work of another branch is perhaps
+    # not in it, so the end of the turn asks for that.
+    [ "$KIL_BRANCH" != "$KIL_DEFAULT" ] || kil_mark_reminded
   elif [ -n "$KIL_REMOTE" ] && [ "$KIL_REMOTE" != "$before_sha" ] && [ "$(kil_count pushed)" -gt 0 ] &&
     [ "$KIL_REMOTE" = "$(git -C "$KIL_TOP" rev-parse HEAD)" ] && kil_was_pushed; then
     text=$(
@@ -726,12 +811,14 @@ shell_command() {
   fi
 
   if [ "$(kil_get "$KIL_RECORD" .none)" = true ]; then text=""; fi
-  # A release is about more than this branch, so its text is the only one, also
-  # for a branch that needs no ticket.
+  # A release is about more than this branch, so it also gives its text for a
+  # branch that needs no ticket. After a merge it is the only text. Each other
+  # text stays, as the release does not say it.
   if [ -n "$REL_KIND" ]; then
-    text=$(release_text)
-    help=""
-    [ "$KIL_BRANCH" != "$KIL_DEFAULT" ] || kil_mark_reminded
+    if [ -n "$shipped" ] && [ "$PR_ACTION" = merge ]; then text=""; fi
+    [ -n "$text" ] || help=""
+    text="$text${text:+
+}$(release_text)"
   fi
   if [ -n "$text" ]; then
     [ -z "$help" ] || [ -n "$(kil_ticket)" ] || text="$text
@@ -741,7 +828,11 @@ Use the keep-it-linear update skill for each change."
     if [ -n "$AGENT" ]; then
       # Only the main agent gets reminders. A pull request event and a release
       # have no other trace, so the end of the turn gives their text.
-      [ -n "$PR_ACTION$REL_KIND" ] && kil_session_set '.pending = (if .pending then .pending + "\n\n" else "" end) + $t' --arg t "$text"
+      if [ -n "$REL_KIND" ]; then
+        keep_text release "$text"
+      elif [ -n "$PR_ACTION" ]; then
+        kil_session_set '.pending = (if .pending then .pending + "\n\n" else "" end) + $t' --arg t "$text"
+      fi
       text=""
     fi
   fi
